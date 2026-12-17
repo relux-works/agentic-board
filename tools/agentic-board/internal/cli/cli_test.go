@@ -76,6 +76,21 @@ func TestPreOpenMalformedFlagsZeroProviderCalls(t *testing.T) {
 		{"grep", "ok", "--file="},
 		{"grep", "ok", "--file", "["},
 		{"grep", "ok", "-C", "-1"},
+		{"--version", "info"},
+		{"info", "--version"},
+		{"version", "--version"},
+		{"-version", "info"},
+		{"--version", "extra"},
+		{"--version", "--", "extra"},
+		{"--version", ""},
+		{"--version", "--remote"},
+		{"---version"},
+		{"--version=nope"},
+		{"info", "--revision", "--json"},
+		{"--json", "info", "--revision"},
+		{"info", "--revision=true", "--json"},
+		{"info", "--revision=nope"},
+		{"info", "--revision", "extra"},
 	}
 	for _, argv := range cases {
 		var out, errOut bytes.Buffer
@@ -400,6 +415,8 @@ func FuzzCLIParse(f *testing.F) {
 	f.Add("--if-match=bad", "info", "", "", "")
 	f.Add("---bad", "update", "TASK-001", "--title=", "")
 	f.Add("--", "-not-a-flag", "show", "TASK-001", "")
+	f.Add("--version", "--json", "", "", "")
+	f.Add("info", "--revision", "--json", "", "")
 	f.Fuzz(func(t *testing.T, a, b, c, d, e string) {
 		args := []string{a, b, c, d, e}
 		runOnce := func() (int, int, int, int, int, int) {
@@ -662,10 +679,150 @@ func TestMutKill_CLI_UpdateBareRefusal(t *testing.T) {
 	}
 }
 
+func TestVersionFlagAliasAndInfoRevision(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. --version and -version match `agentic-board version` (text and --json) with 0 provider calls.
+	baseCode, baseText, baseErr := runCLI(t, dir, nil, "", "version")
+	if baseCode != 0 || baseErr != "" || !strings.Contains(baseText, "test-commit") {
+		t.Fatalf("baseline version: code=%d out=%q err=%q", baseCode, baseText, baseErr)
+	}
+	baseJSONCode, baseJSON, baseJSONErr := runCLI(t, dir, nil, "", "version", "--json")
+	if baseJSONCode != 0 || baseJSONErr != "" || !strings.Contains(baseJSON, `"test-commit"`) {
+		t.Fatalf("baseline version --json: code=%d out=%q err=%q", baseJSONCode, baseJSON, baseJSONErr)
+	}
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--version"}, baseText},
+		{[]string{"-version"}, baseText},
+		{[]string{"--version=true"}, baseText},
+		{[]string{"-version=true"}, baseText},
+		{[]string{"--version", "--json"}, baseJSON},
+		{[]string{"--json", "--version"}, baseJSON},
+		{[]string{"-version", "--json"}, baseJSON},
+		{[]string{"--json", "-version"}, baseJSON},
+	} {
+		var calls int
+		var out, errOut bytes.Buffer
+		code := cli.Run(context.Background(), tc.args, cli.Options{
+			Commit: "test-commit",
+			CWD:    dir,
+			Env:    func(string) string { return "" },
+			Out:    &out, Err: &errOut,
+			Discover: func(string) (cli.Discovery, error) {
+				calls++
+				return cli.Discovery{}, nil
+			},
+			OpenLocal: func(string) (model.DataProvider, error) {
+				calls++
+				return nil, nil
+			},
+			OpenRemote: func(string, string, string) (cli.RemoteProvider, error) {
+				calls++
+				return nil, nil
+			},
+		})
+		if code != 0 || calls != 0 || errOut.Len() != 0 || out.String() != tc.want {
+			t.Fatalf("args %v: code=%d calls=%d out=%q want=%q err=%q", tc.args, code, calls, out.String(), tc.want, errOut.String())
+		}
+	}
+
+	// --version=false alone and --version --help print help cleanly with exit 0.
+	for _, argv := range [][]string{{"--version=false"}, {"--version", "--help"}, {"--help", "--version"}} {
+		code, out, errOut := runCLI(t, dir, nil, "", argv...)
+		if code != 0 || errOut != "" || !strings.Contains(out, "Usage: agentic-board") {
+			t.Fatalf("help/false-version %v: code=%d out=%q err=%q", argv, code, out, errOut)
+		}
+	}
+
+	// Conflicting --version + subcommand with --json returns structured invalid_request JSON on stderr.
+	code, out, errOut := runCLI(t, dir, nil, "", "--version", "info", "--json")
+	if code != 2 || out != "" || !strings.Contains(errOut, `"invalid_request"`) {
+		t.Fatalf("--version info --json: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// 2. info --revision prints bare decimal revision + newline for --if-match CAS scripting.
+	code, _, errOut = runCLI(t, dir, nil, "", "init", "--project", "revcli")
+	if code != 0 {
+		t.Fatalf("init revcli: code=%d err=%s", code, errOut)
+	}
+	code, rev0, errOut := runCLI(t, dir, nil, "", "info", "--revision")
+	if code != 0 || errOut != "" || rev0 != "0\n" {
+		t.Fatalf("fresh info --revision: code=%d out=%q err=%q, want \"0\\n\"", code, rev0, errOut)
+	}
+	code, _, errOut = runCLI(t, dir, nil, "", "--if-match", strings.TrimSpace(rev0), "add", "task", "CAS scripted")
+	if code != 0 {
+		t.Fatalf("add with --if-match from info --revision failed: code=%d err=%s", code, errOut)
+	}
+	code, rev1, errOut := runCLI(t, dir, nil, "", "info", "--revision")
+	if code != 0 || errOut != "" || rev1 != "1\n" {
+		t.Fatalf("post-write info --revision: code=%d out=%q err=%q, want \"1\\n\"", code, rev1, errOut)
+	}
+	// Stale revision from earlier info --revision MUST fail exit 4 (revision_conflict).
+	code, _, errOut = runCLI(t, dir, nil, "", "--if-match", strings.TrimSpace(rev0), "add", "task", "Stale CAS")
+	if code != 4 || !strings.Contains(errOut, "revision_conflict") {
+		t.Fatalf("stale CAS write: code=%d err=%q, want exit 4", code, errOut)
+	}
+	// Explicit --revision=false --json succeeds and emits standard BoardInfo JSON.
+	code, infoJSON, errOut := runCLI(t, dir, nil, "", "info", "--revision=false", "--json")
+	if code != 0 || errOut != "" || !strings.Contains(infoJSON, `"revision":1`) {
+		t.Fatalf("info --revision=false --json: code=%d out=%q err=%q", code, infoJSON, errOut)
+	}
+	// Conflicting info --revision --json emits structured invalid_request JSON on stderr and exits 2.
+	code, out, errOut = runCLI(t, dir, nil, "", "info", "--revision", "--json")
+	if code != 2 || out != "" || !strings.Contains(errOut, `"invalid_request"`) {
+		t.Fatalf("info --revision --json: code=%d out=%q err=%q", code, out, errOut)
+	}
+}
+
 func TestMutKill_CLI_PlanPhaseCriticalExclusive(t *testing.T) {
 	dir := seedCLIBoard(t)
 	code, _, _ := runCLI(t, dir, nil, "", "plan", "--phase", "1", "--critical-path")
 	if code != 2 {
 		t.Fatalf("MUTATION_KILL:cli-plan-exclusive accepted --phase + --critical-path, exit=%d", code)
+	}
+}
+
+func TestMutKill_CLI_VersionFlagConflict(t *testing.T) {
+	dir := seedCLIBoard(t)
+	var calls int
+	var out, errOut bytes.Buffer
+	code := cli.Run(context.Background(), []string{"--version", "info"}, cli.Options{
+		Commit: "test-commit",
+		CWD:    dir,
+		Env:    func(string) string { return "" },
+		Out:    &out, Err: &errOut,
+		Discover: func(string) (cli.Discovery, error) {
+			calls++
+			return cli.Discovery{}, nil
+		},
+		OpenLocal: func(string) (model.DataProvider, error) {
+			calls++
+			return localfs.Open(filepath.Join(dir, ".agentic-board"))
+		},
+	})
+	if code != 2 || calls != 0 {
+		t.Fatalf("MUTATION_KILL:cli-version-flag-conflict expected exit 2 with 0 calls, got code=%d calls=%d out=%q", code, calls, out.String())
+	}
+}
+
+func TestMutKill_CLI_InfoRevisionJSONConflict(t *testing.T) {
+	dir := seedCLIBoard(t)
+	var openCalls int
+	var out, errOut bytes.Buffer
+	code := cli.Run(context.Background(), []string{"--store", filepath.Join(dir, ".agentic-board"), "info", "--revision", "--json"}, cli.Options{
+		CWD: dir,
+		Env: func(string) string { return "" },
+		Out: &out, Err: &errOut,
+		OpenLocal: func(p string) (model.DataProvider, error) {
+			openCalls++
+			return localfs.Open(p)
+		},
+	})
+	if code != 2 || openCalls != 0 {
+		t.Fatalf("MUTATION_KILL:cli-info-revision-json-conflict expected exit 2 with 0 open calls, got code=%d openCalls=%d out=%q", code, openCalls, out.String())
 	}
 }

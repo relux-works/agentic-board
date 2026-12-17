@@ -94,11 +94,19 @@ func parseIfMatchFlag(raw string) (model.Revision, error) {
 }
 
 func (s *commandRun) run(ctx context.Context) (err error) {
-	if s.global.enabled("help") || s.command == "" {
+	if s.global.enabled("help") {
 		return printHelp(s.Out, s.command)
 	}
 	// Pre-open syntactic validation: reject malformed global/command flags with
 	// exit 2 and ZERO discovery or provider calls.
+	if s.global.enabled("version") {
+		if s.command != "" || len(s.args) > 0 {
+			return invalid("--version cannot be combined with a command or positional arguments")
+		}
+	}
+	if s.command == "" && !s.global.enabled("version") {
+		return printHelp(s.Out, "")
+	}
 	if p := s.global.valuePtr("store"); p != nil && strings.TrimSpace(*p) == "" {
 		return invalid("--store must not be empty")
 	}
@@ -118,6 +126,9 @@ func (s *commandRun) run(ctx context.Context) (err error) {
 			return parseErr
 		}
 		s.expected = &rev
+	}
+	if s.global.enabled("version") {
+		return s.clientVersion()
 	}
 	if err := s.validate(); err != nil {
 		return err

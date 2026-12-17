@@ -67,7 +67,7 @@ type commandSpec struct {
 
 var commands = map[string]commandSpec{
 	"init":          {"init [--project ID] [--dir PATH]", "dir", "", 0, 0},
-	"info":          {"info", "", "", 0, 0},
+	"info":          {"info [--revision]", "", "revision", 0, 0},
 	"add":           {"add <epic|story|task|bug> <title> [--parent ID] [--desc TEXT] [--ac TEXT] [--priority PRIORITY] [--repo NAME] [--label LABELS] [--blocked-by IDS] [--check TEXT]...", "parent desc ac priority repo label blocked-by check", "", 2, 2},
 	"show":          {"show <ID>", "", "", 1, 1},
 	"list":          {"list [--type TYPE] [--status STATUS] [--parent ID] [--repo NAME] [--assignee NAME] [--label LABEL] [--blocked|--unblocked] [--search TEXT]", "type status parent repo assignee label search", "blocked unblocked", 0, 0},
@@ -97,7 +97,7 @@ var commands = map[string]commandSpec{
 	"version":       {"version [--remote]", "", "remote", 0, 0},
 }
 
-const globalUsage = "Global flags: --store TARGET --project ID --token TOKEN --if-match REV --json -h/--help"
+const globalUsage = "Global flags: --store TARGET --project ID --token TOKEN --if-match REV --json -h/--help --version"
 
 type invocation struct {
 	command string
@@ -155,12 +155,16 @@ func parse(args []string) (invocation, error) {
 		}
 		switch inv.command {
 		case "":
-			inv.command = arg
-			switch arg {
-			case "get":
-				inv.command = "show"
-			case "ls":
-				inv.command = "list"
+			if arg == "" {
+				inv.args = append(inv.args, arg)
+			} else {
+				inv.command = arg
+				switch arg {
+				case "get":
+					inv.command = "show"
+				case "ls":
+					inv.command = "list"
+				}
 			}
 		case "resource":
 			inv.command += " " + arg
@@ -182,6 +186,8 @@ func (inv invocation) flag(key string) (name string, dest flagValues, boolean bo
 		return "json", inv.global, true
 	case "-h", "--help":
 		return "help", inv.global, true
+	case "-version", "--version":
+		return "version", inv.global, true
 	}
 	switch {
 	case key == "-o":

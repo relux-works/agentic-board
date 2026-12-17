@@ -24,6 +24,10 @@ func (s *commandRun) validate() error {
 		if p := f.valuePtr("dir"); p != nil && strings.TrimSpace(*p) == "" {
 			return invalid("--dir must not be empty")
 		}
+	case "info":
+		if f.enabled("revision") && s.output.json {
+			return invalid("--revision and --json are mutually exclusive")
+		}
 	case "add":
 		if !model.ValidType(s.args[0]) {
 			return invalid("invalid type %q", s.args[0])
@@ -291,6 +295,10 @@ func (s *commandRun) execute(ctx context.Context, p model.DataProvider) error {
 	case "info":
 		info, err := p.Info(ctx)
 		if err != nil {
+			return err
+		}
+		if f.enabled("revision") {
+			_, err = fmt.Fprintf(s.Out, "%d\n", info.Revision)
 			return err
 		}
 		return s.boardInfo(info)

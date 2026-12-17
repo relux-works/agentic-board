@@ -30,7 +30,7 @@ from the current directory name.
 
 | Command | Common options |
 | --- | --- |
-| `init`, `info` | `init --project ID --dir PATH`, `info --json` |
+| `init`, `info` | `init --project ID --dir PATH`, `info --json`, `info --revision` (bare integer revision for `--if-match $(agentic-board info --revision)`; mutually exclusive with `--json`) |
 | `add TYPE "Title"` | `--parent ID --desc TEXT --ac TEXT --priority high --repo NAME --label A,B --blocked-by ID1,ID2 --check TEXT`; repeat `--check` |
 | `show ID` or `get ID` | Notes, checklist, child rollup (for epic/story), resources, revision |
 | `list` or `ls` | `--type TYPE --status STATUS --parent ID --repo NAME --assignee WORKER --label LABEL --blocked --search TEXT`; `--unblocked` for the opposite filter |
@@ -55,7 +55,7 @@ from the current directory name.
 | `q '<query>'` | Layer-1 Query DSL (`schema()`, `guide()`, `get`, `list`, `count`, `distinct`, `summary`, `frontier`, `plan`, `diagnose`, `resources`); `;` batching; `--format compact\|llm\|json` (default `compact`, or `json` with `--json`) |
 | `m '<mutation>'` | Layer-3 Mutation DSL (`create` with optional `checks=[...]`, `update`, `status`, `claim`, `release`, `link`, `unlink`, `note`, `check`, `delete`, `remove_resource`); fail-stop `;` batching with chained `--if-match` CAS; crisp compact receipts in `compact`/`llm` mode (full element receipts under `--json` / `--format json`); optional `author="..."` on `note`/`status`/`claim`/`release`; `--dry-run`, `--confirm` (required for `delete`/`remove_resource`), `--author NAME`, `--format compact\|llm\|json` |
 | `grep '<pattern>'` | Layer-2 scoped full-text RE2 regex search across elements, notes, and UTF-8 resources over `DataProvider` (local & remote parity); `--file GLOB`, `-i`/`--ignore-case`, `-C`/`--context N`, `--format compact\|llm\|json` |
-| `version [--remote]` | Read client build info or the selected server's version |
+| `version [--remote]` | Read client build info or the selected server's version (`--version` / `-version` is a top-level client alias supporting `--json`; cannot be combined with a subcommand or positional args) |
 
 Types are `epic`, `story`, `task`, and `bug`. Statuses are `open`,
 `in_progress`, `review`, `blocked`, `done`, and `cancelled`. Priorities are

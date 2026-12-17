@@ -126,6 +126,8 @@ var requiredInventory = []string{
 	"cli-ifmatch-strict",
 	"cli-update-bare",
 	"cli-plan-exclusive",
+	"cli-version-flag-conflict",
+	"cli-info-revision-json-conflict",
 }
 
 var registry = []mutant{
@@ -869,6 +871,22 @@ var registry = []mutant{
 		Test:    "TestMutKill_CLI_PlanPhaseCriticalExclusive",
 		Find:    `if f.enabled("critical-path") {`,
 		Replace: `if false && f.enabled("critical-path") {`,
+	},
+	{
+		ID:      "cli-version-flag-conflict",
+		File:    "internal/cli/cli.go",
+		Package: "./internal/cli",
+		Test:    "TestMutKill_CLI_VersionFlagConflict",
+		Find:    `if s.command != "" || len(s.args) > 0 {`,
+		Replace: `if false && (s.command != "" || len(s.args) > 0) {`,
+	},
+	{
+		ID:      "cli-info-revision-json-conflict",
+		File:    "internal/cli/commands.go",
+		Package: "./internal/cli",
+		Test:    "TestMutKill_CLI_InfoRevisionJSONConflict",
+		Find:    `if f.enabled("revision") && s.output.json {`,
+		Replace: `if false && f.enabled("revision") && s.output.json {`,
 	},
 }
 
