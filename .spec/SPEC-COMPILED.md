@@ -1,7 +1,7 @@
 # Agentic Board — Unified Compiled Specification
 
 - **Project ID:** `proj_sengezwgd2gov3hi5bu5qx3d2e`
-- **Board Sequence (`board_seq`):** `193`
+- **Board Sequence (`board_seq`):** `196`
 - **Published Nodes:** `9` (`8` support edges)
 
 ## Table of Contents
