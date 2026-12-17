@@ -1,7 +1,7 @@
 # Agentic Board — Unified Compiled Specification
 
 - **Project ID:** `proj_sengezwgd2gov3hi5bu5qx3d2e`
-- **Board Sequence (`board_seq`):** `208`
+- **Board Sequence (`board_seq`):** `210`
 - **Published Nodes:** `9` (`8` support edges)
 
 ## Table of Contents
@@ -12,7 +12,7 @@
   - [`SPEC-001` — SPEC-001: Agentic Board Domain & DAG Engine](./specs/SPEC-001.md) (`accepted`)
   - [`SPEC-003` — SPEC-003: DataProvider Interface & LocalFS Storage](./specs/SPEC-003.md) (`accepted`)
   - [`SPEC-004` — SPEC-004: Remote Wire Protocol & Server](./specs/SPEC-004.md) (`accepted`)
-  - [`SPEC-005` — SPEC-005: CLI & Haligward v8 Skill Contract](./specs/SPEC-005.md) (`accepted`)
+  - [`SPEC-005` — SPEC-005: CLI, Agent-Facing API & Haligward Skill Contract](./specs/SPEC-005.md) (`accepted`)
 - **7. Executable Conformance Suites**
   - [`CONF-001` — CONF-001: Domain & DAG Engine Executable Conformance Suite](./specs/CONF-001.md) (`accepted`)
   - [`CONF-002` — CONF-002: DataProvider & LocalFS Storage Executable Conformance Suite](./specs/CONF-002.md) (`accepted`)
@@ -404,84 +404,106 @@ Incoming HTTP Request
 
 ---
 
-### SPEC-005: CLI & Haligward v8 Skill Contract
+### SPEC-005: CLI, Agent-Facing API & Haligward Skill Contract
 
-- **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `1` · **Revision:** `r3` (`rev_wt4dgeskpddixxdbm5745yoas4`)
+- **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r4` (`rev_ji4c545dovvzjpaft3c54t422y`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `CONF-004`
 
-# SPEC-005: CLI & Haligward v8 Skill Contract
+# SPEC-005: CLI, Agent-Facing API & Haligward Skill Contract
 
 ## 1. Abstract, Scope & Non-Goals
 
-This specification defines the `agentic-board` CLI command surface, configuration precedence, strict flag parsing and flag-presence rules, exit-code contract, JSON and terminal-safe text formatting, atomic CLI file I/O, Haligward schema-8 skill manifest (`agent-skill.json`), root `SKILL.md` + `references/` documentation, canonical `Makefile` entrypoints, and complete brand/packaging hygiene.
+This specification defines the `agentic-board` CLI command surface, the 3-layer Agent-Facing API (`q`, `m`, `grep`, `schema()`, `guide()` backed by `github.com/relux-works/skill-agent-facing-api/agentquery v1.8.0` over `DataProvider`), configuration precedence, strict flag parsing and flag-presence rules, exit-code contract, JSON and terminal-safe text formatting, atomic CLI file I/O, Haligward schema-9 skill manifest (`agent-skill.json`), root `SKILL.md` + `references/` documentation, canonical `Makefile` entrypoints, and complete brand/packaging hygiene.
 
-**Scope:** `cmd/agentic-board`, `internal/cli`, `agent-skill.json`, `SKILL.md`, `README.md`, `references/cli.md`, `references/workflow.md`, and `Makefile`.
+**Scope:** `cmd/agentic-board`, `internal/cli`, `internal/agentapi`, `agent-skill.json`, `SKILL.md`, `README.md`, `references/cli.md`, `references/workflow.md`, and `Makefile`.
 
 **Explicit Non-Goals (Out of Scope):**
 - Hosting agent sessions, spawning worker processes, storing model policies, or scheduling tasks (external agent runtimes and supervised session hosts are strictly out of scope and referenced only as external callers).
 - Legacy pre-reboot binary names, legacy environment variables, legacy config/store paths, or compatibility symlinks (zero legacy tails permitted).
+- Importing `agentquery/cobraext` or any third-party CLI framework (CLI parsing remains pure Go stdlib).
 - Domain engine internals (`SPEC-001`), localfs storage internals (`SPEC-003`), and HTTP/Unix wire internals (`SPEC-004`).
 
 ## 2. Terminology & Numbered Rule Inventory
 
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", and "MAY" in this document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174). Every rule is tagged `decided` or `open`; implementations MUST fail closed on any `open` rule.
 
-- **`AB-CLI-001` [decided] — Complete Command Surface:** `agentic-board` MUST implement exactly the following commands (aliases in parentheses): `init`, `info`, `add`, `show` (`get`), `list` (`ls`), `update`, `status`, `claim`, `release`, `link`, `unlink`, `note`, `check`, `rm`, `resource add`, `resource link`, `resource list`, `resource get`, `resource rm`, `frontier`, `plan`, `diagnose`, `export`, `import`, `version`. Global flags (`--store`, `--project`, `--token`, `--if-match`, `--json`, `-h`/`--help`) MAY appear before or after the command.
+- **`AB-CLI-001` [decided] — Complete Command Surface:** `agentic-board` MUST implement exactly the following commands (aliases in parentheses): `init`, `info`, `add`, `show` (`get`), `list` (`ls`), `update`, `status`, `claim`, `release`, `link`, `unlink`, `note`, `check`, `rm`, `resource add`, `resource link`, `resource list`, `resource get`, `resource rm`, `frontier`, `plan`, `diagnose`, `export`, `import`, `q`, `m`, `grep`, `version`. Global flags (`--store`, `--project`, `--token`, `--if-match`, `--json`, `-h`/`--help`) MAY appear before or after the command.
 - **`AB-CLI-002` [decided] — Configuration Precedence & Local Project Identity Verification:**
   - Store: `--store` flag > `AGENTIC_BOARD_STORE` env > `localfs.Discover(cwd)` (searching `.agentic-board.json`, `.agentic-board/`, and linked Git worktree common repo).
   - Project: `--project` flag > `AGENTIC_BOARD_PROJECT` env > discovered `Project` (or `projectFromDir(cwd)` on `init` when omitted). When an explicit project is selected (via `--project`, `AGENTIC_BOARD_PROJECT`, or `.agentic-board.json`) against a local store, the CLI MUST verify `info.Project == selectedProject` before executing mutations and fail closed with exit `2` (`invalid_request`) on mismatch.
   - Token: `--token` flag > `AGENTIC_BOARD_TOKEN` env.
-  - Note author (for `note` and `status --note`): `--author` flag > `AGENTIC_BOARD_AUTHOR` env > `USER` env.
+  - Note author (for `note`, `status --note`, and `m` `note`/`status`): `--author` flag > `AGENTIC_BOARD_AUTHOR` env > `USER` env.
 - **`AB-CLI-003` [decided] — Pre-Open Flag Parsing & Presence Semantics:**
   - All command-specific flag presence, choice, and mutual-exclusivity checks MUST execute BEFORE board discovery or opening any provider so malformed invocations ALWAYS exit `2` with zero provider calls.
-  - Long flags MUST start with exact `"--"` (never `"---"` or more dashes); short flags are strictly `-h` and `-o`. `--` terminates flag parsing so subsequent tokens are literal positional arguments. Unknown flags or missing flag values MUST fail with exit `2`.
+  - Long flags MUST start with exact `"--"` (never `"---"` or more dashes); short flags are strictly `-h` (global help), `-o` (`resource get`), `-i` (`grep --ignore-case`), and `-C` (`grep --context`). `--` terminates flag parsing so subsequent tokens are literal positional arguments. Unknown flags or missing flag values MUST fail with exit `2`.
   - The parser MUST distinguish omitted vs explicitly provided empty values (`valuePtr(name) != nil`):
-    - Explicit empty `--store=""`, `init --dir=""`, `init --project=""`, `claim --note=""`, `release --note=""`, `status --note=""`, `resource get -o=""`, `add --priority=""`, `list --type=""`, `list --status=""`, `frontier --type=""` MUST fail with exit `2` (`invalid_request`).
+    - Explicit empty `--store=""`, `init --dir=""`, `init --project=""`, `claim --note=""`, `release --note=""`, `status --note=""`, `resource get -o=""`, `add --priority=""`, `list --type=""`, `list --status=""`, `frontier --type=""`, `q --format=""`, `m --format=""`, `grep --format=""`, `grep --file=""` MUST fail with exit `2` (`invalid_request`).
     - Explicit `--token=""` overrides `AGENTIC_BOARD_TOKEN` to empty (allowing unauthenticated local/Unix override).
     - `update` MUST accept explicit `--field=` to clear optional text fields (`desc`, `ac`, `parent`, `repo`, `assignee`, `branch`, `commit`), reject `--title=`, `--status=`, `--priority=` with exit `2`, and reject bare `update <ID>` with zero update flags with exit `2`.
     - `status` MUST accept `--commit`, `--note`, and `--author`, applying status + optional commit + optional note atomically in one `Update` call.
-    - Mutually exclusive flags MUST fail with exit `2`: `list --blocked --unblocked`, `plan --phase N --critical-path`, and `resource add` specifying more than one source among `<file-path>`, `--content`, `--stdin`.
+    - Mutually exclusive flags MUST fail with exit `2`: `list --blocked --unblocked`, `plan --phase N --critical-path`, `resource add` specifying more than one source among `<file-path>`, `--content`, `--stdin`, and `q`/`m`/`grep` combining `--json` with `--format compact` or `--format llm`.
 - **`AB-CLI-004` [decided] — Strict `--if-match` Grammar:** `--if-match` MUST accept only `<uint64>`, `rev-<uint64>`, or `"rev-<uint64>"`. Quoted bare integers (`"7"`), negative numbers, non-digits, empty string, or uint64 overflow MUST fail with exit `2` (`invalid_request`).
 - **`AB-CLI-005` [decided] — Deterministic Exit Codes:**
   - `0`: command succeeded (`--help` and no-args help also exit `0`).
   - `1`: `storage_error`, `transport_error`, `unavailable`, `payload_too_large`, `unusable_plan`, `unhealthy_board`, or untyped internal error.
-  - `2`: usage error, bad config, `invalid_request`, `invalid_parent`, `invalid_resource`.
+  - `2`: usage error, bad config, `invalid_request`, `invalid_parent`, `invalid_resource`, DSL parse/validation error, read/write boundary misuse, or unconfirmed destructive mutation.
   - `3`: `unauthorized`, `forbidden`.
   - `4`: `not_found`, `already_exists`, `already_claimed`, `blocked`, `dependency_cycle`, `dependency_conflict`, `revision_conflict`.
 - **`AB-CLI-006` [decided] — Structured `--json` & Sanitized Text Output:**
   - With `--json`, stdout receives a single JSON object (HTML escaping disabled) and errors write a single `model.Error` JSON object to stderr.
-  - In text mode, every rendered table/field value MUST neutralize all Unicode control characters (including `ESC` `\x1b`, CR, LF, NUL, and C1 control codes `U+0080..U+009F`) via `cell()` so untrusted element titles/notes cannot inject terminal escape sequences or break columns.
+  - In text and `compact`/`llm` modes, every rendered value MUST neutralize raw terminal control characters (`\x00-\x08`, `\x0b-\x1f` including ANSI `ESC` `\x1b`, `\x7f`, and C1 `U+0080..U+009F`; standard table `cell()` also neutralizes `\r`/`\n`/`\t`, while compact multi-line output preserves `\n`/`\t`) so untrusted element titles, notes, or resource content cannot inject terminal escape sequences.
   - `export -` ALWAYS emits raw snapshot JSON to stdout; `resource get <ID> <name>` to stdout (or `-o -`) ALWAYS emits raw payload bytes (even when `--json` is passed).
   - Unusable `plan` and unhealthy `diagnose` MUST write the full structured/text report (without discarding phase/problem/cycle details on unusable plans) to stdout BEFORE writing the exact `unusable_plan` / `unhealthy_board` error to stderr and exiting `1`.
   - `show` on an `epic` or `story` MUST include child elements rollup (`children` in JSON, `CHILDREN X/Y done` table in text) when children exist, propagating `List` errors (never silently swallowing them) and re-reading once if `Get` and `List` observe different revisions so rollups remain revision-consistent.
 - **`AB-CLI-007` [decided] — Safe Atomic File Output & Bounded Import:**
   - `export <FILE>` and `resource get <ID> <name> -o <FILE>` MUST write atomically via same-directory temp file `.agentic-board-*` (mode `0600`) -> `f.Sync()` -> `f.Close()` -> `os.Rename` -> parent dir `Sync()` so partial files never appear on failure.
-  - `import <FILE|->` MUST cap JSON input at `MaxSnapshotBytes` (`32 MiB`) via `io.LimitReader`, rejecting oversized inputs with `payload_too_large` (exit `1`), and reject `null`, non-object, or trailing tokens with `invalid_request` (exit `2`).
-- **`AB-CLI-008` [decided] — Zero Legacy Branding & Public Hygiene:**
-  - Module path MUST be `github.com/relux-works/agentic-board` under `tools/agentic-board/` with ZERO third-party Go dependencies (`go.mod` contains only `module` and `go 1.25.5`).
+  - `import <FILE|->` MUST cap JSON input at `MaxSnapshotBytes` (`32 MiB`) via `io.LimitReader`, rejecting oversized inputs with `payload_too_large` (exit `1`), and reject `null`, non-object, duplicate keys, or trailing tokens with `invalid_request` (exit `2`).
+- **`AB-CLI-008` [decided] — Zero Legacy Branding & Dependency Discipline:**
+  - Module path MUST be `github.com/relux-works/agentic-board` under `tools/agentic-board/` (`go 1.25.5`).
+  - The ONLY permitted external module dependency in `tools/agentic-board/go.mod` is the first-party public module `github.com/relux-works/skill-agent-facing-api/agentquery v1.8.0`, importing strictly the pure-stdlib root package `agentquery` (MUST NOT import `agentquery/cobraext` or any third-party runtime package).
   - Binaries MUST be `agentic-board` and `agentic-board-server`; store `.agentic-board/`; config `.agentic-board.json`; env vars `AGENTIC_BOARD_{STORE,PROJECT,TOKEN,AUTHOR,DATA_DIR,LISTEN,UNIX_SOCKET}`.
   - Tracked repository files MUST contain zero legacy pre-reboot brand references, zero personal handles, zero local hostnames, and zero local home paths.
-- **`AB-CLI-009` [decided] — Haligward v8 Skill Manifest (`agent-skill.json`):**
-  - `schema_version`: `8`, `runtime_roots`: `[]`, `build_roots`: `["tools/agentic-board"]`.
+- **`AB-CLI-009` [decided] — Haligward Schema-9 Skill Manifest (`agent-skill.json`):**
+  - Haligward `haligward-wire` supports `schema_version` `1..=9`, where `9` is the latest schema band (preserving 100% of v8 `build_roots`/`go-v1`/file/capability semantics and adding optional `dependencies.skills.*.directory`).
+  - `agent-skill.json` MUST declare `schema_version: 9`, `name: "agentic-board"`, `version: "0.2.0"`, `runtime_roots: []`, `build_roots: ["tools/agentic-board"]`.
   - `files.include`: `["SKILL.md", "agent-skill.json", "references/**", "tools/agentic-board/**"]`.
   - `files.exclude`: `["**/*_test.go", "tools/agentic-board/cmd/mutgate/**"]`.
   - `capabilities`: `network: ["127.0.0.1", "localhost"]`, `filesystem: "repo"`, `exec: ["git"]`, `env_read`: `["AGENTIC_BOARD_STORE", "AGENTIC_BOARD_PROJECT", "AGENTIC_BOARD_TOKEN", "AGENTIC_BOARD_AUTHOR", "AGENTIC_BOARD_DATA_DIR", "AGENTIC_BOARD_LISTEN", "AGENTIC_BOARD_UNIX_SOCKET", "USER"]`.
   - `commands`: `agentic-board` (`build`, `go-v1`, `tools/agentic-board/cmd/agentic-board`) and `agentic-board-server` (`build`, `go-v1`, `tools/agentic-board/cmd/agentic-board-server`). `dependencies`: `{}`.
-  - MUST pass `haligward skill check .` with `ok: true`, `issues: []`, `quick_validate: 0`.
-- **`AB-CLI-010` [decided] — Skill Docs & Lead-Per-Project Worktree Contract:** Root `SKILL.md` (`name: agentic-board`), `references/cli.md`, `references/workflow.md`, and `README.md` MUST document Lead-per-project DAG ownership, single-repo & multi-repo product roots, isolated Git worktrees, atomic `claim`/`release`/`status --note`, signed commits, and explicit non-ownership of external agent runtimes/session hosts.
+  - MUST pass `haligward skill check .` with `ok: true`, `issues: []`, `quick_validate: 0`, and declared `"skill": "agentic-board"`.
+- **`AB-CLI-010` [decided] — Skill Docs & Lead-Per-Project Worktree Contract:** Root `SKILL.md` (`name: agentic-board`), `references/cli.md`, `references/workflow.md`, and `README.md` MUST document the 3-layer Agent-Facing API (`q`, `m`, `grep`, `schema()`, `guide()`), Lead-per-project DAG ownership, single-repo & multi-repo product roots, isolated Git worktrees, atomic `claim`/`release`/`status --note`, signed commits, and explicit non-ownership of external agent runtimes/session hosts.
 - **`AB-CLI-011` [decided] — Canonical `Makefile` Entrypoints:** `Makefile` MUST expose `build` (compiles `bin/agentic-board` and `bin/agentic-board-server` with `-mod=readonly`), `vet`, `test`, `fuzz`, `mutate`, `skill-check`, and `spec-sync`.
+- **`AB-CLI-012` [decided] — Layer-1 Query DSL (`q '<query>'`, `schema()`, `guide()`):**
+  - `agentic-board q '<query>' [--format compact|llm|json]` MUST execute strictly over `model.DataProvider` (zero direct filesystem access), producing byte-identical results across `LocalProvider`, `RemoteProvider (HTTP)`, and `RemoteProvider (Unix)`.
+  - Default format is `compact` (`agentquery.LLMReadable`), or `json` (`agentquery.HumanReadable`) when global `--json` is set.
+  - Strict read-only boundary: MUST parse the full AST via `schema.Parse` before execution and fail closed with exit `2` (`invalid_request`) with zero provider mutations if ANY statement invokes a registered mutation or unknown operation/field.
+  - MUST register all 19 element fields (`id`, `type`, `title`, `status`, `priority`, `parent_id`, `repo`, `assignee`, `branch`, `commit_sha`, `labels`, `blocked_by`, `description`, `acceptance_criteria`, `checklist`, `notes`, `resources`, `created_at`, `updated_at`), 4 field presets (`minimal`, `default`, `overview`, `full` with default `default`), 6 `FilterableField`s (`type`, `status`, `priority`, `parent_id`, `repo`, `assignee`, auto-enabling `distinct(<field>)`), 10 `SortableField`s (`id`, `type`, `title`, `status`, `priority` ranked `critical < high < medium < low`, `parent_id`, `repo`, `assignee`, `created_at`, `updated_at`), and read operations with full `OperationWithMetadata`: `get`, `list` (filters + `label`, `blocked`, `search`, `sort_<field>=asc|desc`, `skip`, `take`, refusing unknown named args), `count`, `distinct`, `summary`, `frontier`, `plan`, `diagnose`, `resources`, built-in `schema()`, and progressive `guide([topic=NAME])` registered via `agentquery.GuideTopic`/`GuideWorkflow` (`orientation`, `worktree-workflow`, `mutations-and-cas`, `search-and-resources`).
+  - Semicolon `;` batching executes statements in source order. Queries consisting exclusively of `schema` and/or `guide` MAY execute without an initialized board when `--store` is omitted and MUST produce identical output when attached to any `DataProvider`.
+  - If any statement in a query returns an execution error object (`{"error": ...}`), stdout still receives the formatted result and the CLI exits non-zero mapped cleanly from the error (`2` validation/parse, `3` auth, `4` not_found, `1` storage/transport).
+- **`AB-CLI-013` [decided] — Layer-3 Mutation DSL (`m '<mutation>'`, `;` Batching & CAS):**
+  - `agentic-board m '<mutation>' [--format compact|llm|json] [--dry-run] [--confirm] [--author NAME]` MUST execute strictly over `model.DataProvider`, producing identical outcomes across `LocalProvider`, `RemoteProvider (HTTP)`, and `RemoteProvider (Unix)`.
+  - Strict write-only boundary: MUST parse the full AST via `schema.Parse` before execution and refuse with exit `2` (`invalid_request`) if ANY statement invokes a read-only operation.
+  - MUST register 11 mutations with `MutationWithMetadata` (explicit `Required`, `Enum`, `Destructive`, `Idempotent`, `Examples`): `create`, `update`, `status`, `claim`, `release`, `link`, `unlink`, `note`, `check`, `delete` (`Destructive: true`), and `remove_resource` (`Destructive: true`). Layer-1 framework validation MUST surface `UNKNOWN_ARGUMENT`, `UNEXPECTED_ARGUMENT`, `REQUIRED`, and `INVALID_VALUE` with `allowed_values` and `hint`.
+  - Destructive safety: MUST inspect parsed AST statements (never raw `;` splitting) BEFORE executing statement 1; if ANY statement is destructive (`delete`, `remove_resource`) and neither `--confirm` nor `--dry-run` is set, refuse with exit `2` (`invalid_request`) and ZERO mutations.
+  - Dry-run: `--dry-run` injects `dry_run=true` into parsed AST statements (preserving quoted semicolons inside strings); handlers validate inputs, check target existence, and verify `--if-match` against current `Info().Revision` without modifying board state.
+  - Batched CAS chaining: when `--if-match N` is supplied on a `;`-batched mutation, statement 1 passes `expected = N`; after each non-dry-run succeeding mutation yielding revision `R'`, the runner MUST advance `expected = R'` for the next statement so an uncontended batch succeeds monotonically while any concurrent external write interleaving between statements fails closed with `revision_conflict`. If a statement fails, `expected` MUST NOT advance.
+  - Output & exit code: `MutationResult` (`ok`, `result`, `errors`) is emitted to stdout (enriching domain failures with exact `model.Error.Code`), and any statement with `ok == false` MUST cause a non-zero exit code (`2` Layer-1/validation/invalid, `3` auth, `4` CAS/conflict/not_found/blocked/cycle, `1` storage/transport).
+- **`AB-CLI-014` [decided] — Layer-2 Scoped Full-Text Search (`grep '<pattern>'`):**
+  - `agentic-board grep '<pattern>' [--file GLOB] [-i|--ignore-case] [-C|--context N] [--format compact|llm|json]` MUST implement `agentquery.SearchProvider` strictly over `model.DataProvider` (zero direct filesystem reads) for identical results across `LocalProvider`, `RemoteProvider (HTTP)`, and `RemoteProvider (Unix)`.
+  - Pre-open validation MUST reject empty pattern, pattern > `1024` bytes, invalid RE2 regex, invalid `--file` glob, negative `-C`/`--context`, explicit empty `--file=""` / `--format=""`, or `--json` combined with `--format compact|llm` with exit `2` and zero provider calls.
+  - Searches a deterministic virtual document set ordered by element ID then resource name: `elements/<ID>.md` (element metadata + description + acceptance criteria + checklist), `elements/<ID>/notes.md` (notes, when present), `elements/<ID>/resources.md` (resource metadata, when present), and `elements/<ID>/resources/<name>` for UTF-8 non-binary `file` resources with `Size <= 256 KiB` within a `4 MiB` per-invocation scan budget (fetched via `ReadResource` only when matching `--file` glob if set).
 
 ## 3. CLI Command Lifecycle & Output Contract
 
 ```text
 os.Args[1:]
-  -> parse(): single-pass flag/positional split honoring `--` & exact `--`/`-o`/`-h`
-  -> help short-circuit (exit 0) | --if-match validation (exit 2) | arity & command flag presence/choice/exclusivity validation (exit 2, ZERO discovery/provider calls)
-  -> local-only short-circuits: `version` (without --remote), `init`
+  -> parse(): single-pass flag/positional split honoring `--` & exact `--`/`-h`/`-o`/`-i`/`-C`
+  -> help short-circuit (exit 0) | --if-match validation (exit 2) | arity & command flag/DSL/regex pre-open validation (exit 2, ZERO discovery/provider calls)
+  -> local/metadata short-circuits: `version` (without --remote), `init`, pure offline `q 'schema()/guide()'` (when --store omitted)
   -> target(): --store > AGENTIC_BOARD_STORE > Discover(cwd); --project > AGENTIC_BOARD_PROJECT > discovered
   -> open(): LocalProvider (localfs.Open) or RemoteProvider (remote.NewClient); for local store with explicit project selection, verify info.Project == project BEFORE executing any mutation (exit 2 on mismatch)
-  -> execute(): invoke DataProvider -> format JSON or sanitized text
+  -> execute(): invoke DataProvider (direct subcommand or internal/agentapi over DataProvider) -> format JSON or sanitized text/compact
   -> closeProvider(): propagate Close error if command succeeded -> map to ExitCode (0|1|2|3|4)
 ```
 
@@ -509,25 +531,31 @@ os.Args[1:]
 | `frontier` | *(0)* | `--all`, `--type`, `--repo` |
 | `plan` | `[SCOPE_ID]` | `--active`, `--phase N`, `--critical-path` |
 | `export`, `import` | `<file\|->` | *(none)* |
+| `q` | `<query>` | `--format compact\|llm\|json` |
+| `m` | `<mutation>` | `--format compact\|llm\|json`, `--dry-run`, `--confirm`, `--author` |
+| `grep` | `<pattern>` | `--file GLOB`, `-i`/`--ignore-case`, `-C`/`--context N`, `--format compact\|llm\|json` |
 | `version` | *(0)* | `--remote` |
 
 ## 5. Honest Threat Model & Security Invariants
 
-- **Terminal Injection Defense:** Text rendering passes all user-supplied strings through `cell()` to neutralize ANSI `ESC` and control sequences before writing to stdout/stderr.
-- **Secret Hygiene:** `--token` / `AGENTIC_BOARD_TOKEN` values MUST NEVER be echoed to stdout, stderr, `info`, or `board.json`.
-- **Offline Supply-Chain Integrity:** Haligward `go-v1` builds strictly offline with zero third-party Go modules and `-mod=readonly`, excluding test and mutation harness files from packaged skill archives.
+- **Terminal Injection Defense:** Text rendering (`cell()`) and compact `q`/`m`/`grep` output neutralize raw ANSI `ESC` and control sequences before writing to stdout/stderr.
+- **No Shell Eval & Read/Write Separation:** `q` and `m` parse DSL strings purely in-process via `agentquery`'s recursive-descent parser (never shell eval); `q` refuses mutations before execution, `m` refuses read operations and unconfirmed destructive mutations before execution.
+- **Resource Exhaustion Bounds:** `grep` caps pattern length (`1024` bytes), per-file blob size (`256 KiB`), and total blob scan bytes (`4 MiB`), and skips binary (NUL/non-UTF-8) blobs. `import` caps input at `32 MiB`.
+- **Secret Hygiene:** `--token` / `AGENTIC_BOARD_TOKEN` values MUST NEVER be echoed to stdout, stderr, `info`, `q`/`m`/`grep` output, or `board.json`.
+- **Supply-Chain Discipline:** Only the first-party `github.com/relux-works/skill-agent-facing-api/agentquery v1.8.0` root package (pure Go stdlib imports) is permitted in `go.mod` with pinned `go.sum` and `-mod=readonly` builds; zero third-party runtime packages are imported, and test/mutation harnesses are excluded from packaged skill archives.
 
 ## 6. Conformance Matrix & Verification Gates
 
 | Vector ID | Governing Rules | Positive & Negative Verification | Execution Target |
 | --- | --- | --- | --- |
-| `CONF-004-V1` | `AB-CLI-001..004` | Every command & alias, global/env/discovery precedence, `---flag` refusal, explicit empty flag-presence refusals (`--store=""`, `--dir=""`, `--project=""`, `--note=""`, `-o=""`), `status --author`, `update` bare refusal & `--field=` clear, `--phase`+`--critical-path` refusal, `--if-match` grammar | `internal/cli` |
-| `CONF-004-V2` | `AB-CLI-005..007` | Exit codes `0\|1\|2\|3\|4`, JSON stdout/stderr schemas, `ESC`/control-char neutralization in text mode, atomic `export`/`resource get -o`, bounded `import` >32 MiB refusal, `plan` unusable & `diagnose` unhealthy stdout+stderr+exit 1 | `internal/cli` |
-| `CONF-004-V3` | `AB-CLI-008..011` | `haligward skill check .` (`0` issues), zero legacy pre-reboot brand references in tracked files, canonical `Makefile` build + Real-Seam smoke on arm64 binaries (`localfs` multi-worktree, HTTP auth positive/401, Unix socket, CAS exit 4) | Real-Seam Smoke + Haligward |
+| `CONF-004-V1` | `AB-CLI-001..004` | Every command & alias, global/env/discovery precedence, `---flag` refusal, explicit empty flag-presence refusals, `status --author`, `update` bare refusal & `--field=` clear, `--phase`+`--critical-path` refusal, `--if-match` grammar | `internal/cli` |
+| `CONF-004-V2` | `AB-CLI-005..007` | Exit codes `0\|1\|2\|3\|4`, JSON stdout/stderr schemas, `ESC`/control-char neutralization in text & compact modes, atomic `export`/`resource get -o`, bounded `import` >32 MiB refusal, `plan` unusable & `diagnose` unhealthy stdout+stderr+exit 1 | `internal/cli` |
+| `CONF-004-V3` | `AB-CLI-008..011` | `haligward skill check .` (`0` issues, `schema_version: 9`, `"skill":"agentic-board"`), zero legacy pre-reboot brand references in tracked files, `go.mod` stdlib+`agentquery v1.8.0`-only (0 third-party imports), canonical `Makefile` build + Real-Seam smoke on arm64 binaries | `internal/conformance` + Real-Seam Smoke + Haligward |
+| `CONF-004-V4` | `AB-CLI-012..014` | Full `q` (projection, presets, `;` batch, `FilterableField`/`distinct`, `SortableField`, `schema()`, `guide()`), `m` (`;` batch, `AllowedValues`+`Hint`, `--dry-run`, `--confirm`, batched `--if-match` CAS chaining & conflict), and `grep` (`--file`, `-i`, `-C`, text vs binary skip, budget cap) executed identically across `LocalProvider`, `RemoteProvider (HTTP)`, and `RemoteProvider (Unix)` | `internal/agentapi` + `internal/cli` + `internal/conformance` |
 
-**Verification Gates (`CONF-004`):** `go vet ./...`, `go test -race -count=1 ./internal/cli`, bounded native fuzzer `FuzzCLIParse`, targeted native Go mutation gate (`mutgate`, 100% kill-rate on flag-dash parsing, empty-flag presence guards, `--if-match` parser, and exit-code mapping), `haligward skill check .`, and Real-Seam staged-binary smoke.
+**Verification Gates (`CONF-004`):** `go vet ./...`, `go test -race -count=1 ./internal/agentapi ./internal/cli ./internal/conformance`, bounded native fuzzers `FuzzCLIParse` (`internal/cli`) and `FuzzAgentQueryDSL` (`internal/agentapi`), targeted native Go mutation gate (`mutgate`, 100% kill-rate on flag-dash parsing, empty-flag presence guards, `--if-match` parser, exit-code mapping, `q`/`m` read/write separation, destructive `--confirm` AST check, batched CAS chaining, and `grep` pattern/cap guards), `haligward skill check .`, and Real-Seam staged-binary smoke.
 
-**Approximation Ledger:** CLI unit tests run against an in-memory `DataProvider` fixture for exhaustive flag/error matrix coverage, while real-binary E2E behavior over real OS locks, HTTP, Unix sockets, Git worktrees, and Haligward manifest validation is verified by the Real-Seam smoke gate.
+**Approximation Ledger:** Exhaustive CLI flag/error matrices run fast in-process against deterministic fixtures, while full `DataProvider` differential parity (`q`/`m`/`grep`/`schema()`/`guide()` across localfs, loopback HTTP, and Unix socket), real OS locks, Git worktrees, and Haligward schema-9 validation are verified in `internal/conformance` and the Real-Seam smoke gate on the compiled arm64 release binaries.
 
 ---
 
