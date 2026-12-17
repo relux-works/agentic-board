@@ -1,5 +1,5 @@
 {
-  "board_seq": 90,
+  "board_seq": 92,
   "edges": [
     {
       "kind": "supports",
@@ -15,6 +15,11 @@
       "kind": "supports",
       "source": "AXIOM-001",
       "target": "SPEC-004"
+    },
+    {
+      "kind": "supports",
+      "source": "AXIOM-001",
+      "target": "SPEC-005"
     },
     {
       "kind": "supports",
@@ -72,6 +77,18 @@
       "type": "spec"
     },
     {
+      "depth": 1,
+      "entity_id": "ent_tqpm6skl7atw4lubvjxjpcqhmy",
+      "file": "specs/SPEC-005.md",
+      "key": "SPEC-005",
+      "rev_id": "rev_eju7cgeyw7zgltohpjxe6ildzu",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "SPEC-005: CLI & Haligward v8 Skill Contract",
+      "type": "spec"
+    },
+    {
       "depth": 2,
       "entity_id": "ent_65hvyeiqnxh4q6xtnkt76mcori",
       "file": "specs/CONF-001.md",
@@ -90,14 +107,14 @@
   "schema": "axiloom-spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 5
+      "accepted": 6
     },
     "by_type": {
       "axiom": 1,
       "conformance": 1,
-      "spec": 3
+      "spec": 4
     },
-    "support_edges": 4,
-    "total_nodes": 5
+    "support_edges": 5,
+    "total_nodes": 6
   }
 }
