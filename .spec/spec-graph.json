@@ -1,5 +1,5 @@
 {
-  "board_seq": 191,
+  "board_seq": 193,
   "edges": [
     {
       "kind": "supports",
@@ -132,10 +132,10 @@
       "entity_id": "ent_kvwzsyyxsvlrit272ckx7i2ema",
       "file": "specs/CONF-003.md",
       "key": "CONF-003",
-      "rev_id": "rev_bs7zmm5re2xw6rfkbycvefocyi",
-      "rev_no": 3,
+      "rev_id": "rev_fu4kfzez3qtgpbyi34fwmr6jki",
+      "rev_no": 4,
       "state": "accepted",
-      "support_state": "unsupported",
+      "support_state": "supported",
       "title": "CONF-003: Remote Wire Protocol & Server Executable Conformance Suite",
       "type": "conformance"
     },
