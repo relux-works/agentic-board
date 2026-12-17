@@ -1,7 +1,7 @@
 # Agentic Board — Unified Compiled Specification
 
 - **Project ID:** `proj_sengezwgd2gov3hi5bu5qx3d2e`
-- **Board Sequence (`board_seq`):** `212`
+- **Board Sequence (`board_seq`):** `214`
 - **Published Nodes:** `9` (`8` support edges)
 
 ## Table of Contents
@@ -609,7 +609,7 @@ os.Args[1:]
 
 ### CONF-002: DataProvider & LocalFS Storage Executable Conformance Suite
 
-- **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r4` (`rev_tfs5yqfk6gfurvncitj3ghhtzm`)
+- **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r5` (`rev_jufkbba6iqkf7hvutnztbnimwu`)
 - **Grounded On:** `SPEC-003`
 
 # CONF-002: DataProvider & LocalFS Storage Executable Conformance Suite
