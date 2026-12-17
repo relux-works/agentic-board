@@ -1,5 +1,5 @@
 {
-  "board_seq": 80,
+  "board_seq": 82,
   "edges": [
     {
       "kind": "supports",
@@ -30,11 +30,11 @@
       "entity_id": "ent_alixfzb4ndugqmrlqwcwc6qr2y",
       "file": "specs/SPEC-001.md",
       "key": "SPEC-001",
-      "rev_id": "rev_rboiebvdrdz345wtyiwmmzfqfq",
-      "rev_no": 1,
+      "rev_id": "rev_4bfkmwdzad6vynwuswyjdx3o74",
+      "rev_no": 2,
       "state": "accepted",
-      "support_state": "unsupported",
-      "title": "SPEC-001: Swarma Board Core Engine, Unified DataProvider, CLI & Haligward Skill Contract (v2)",
+      "support_state": "supported",
+      "title": "SPEC-001: Agentic Board Domain & DAG Engine",
       "type": "spec"
     },
     {

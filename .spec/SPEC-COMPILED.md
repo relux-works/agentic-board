@@ -1,7 +1,7 @@
 # Agentic Board — Unified Compiled Specification
 
 - **Project ID:** `proj_sengezwgd2gov3hi5bu5qx3d2e`
-- **Board Sequence (`board_seq`):** `80`
+- **Board Sequence (`board_seq`):** `82`
 - **Published Nodes:** `3` (`2` support edges)
 
 ## Table of Contents
@@ -9,7 +9,7 @@
 - **1. Root Axioms (Foundational Invariants)**
   - [`AXIOM-001` — AXIOM-001: Lightweight Product-Level DAG & Dual-Mode DataProvider Principle](./specs/AXIOM-001.md) (`accepted`)
 - **3. Normative Specifications (RFC 2119 / RFC 8174)**
-  - [`SPEC-001` — SPEC-001: Swarma Board Core Engine, Unified DataProvider, CLI & Haligward Skill Contract (v2)](./specs/SPEC-001.md) (`accepted`)
+  - [`SPEC-001` — SPEC-001: Agentic Board Domain & DAG Engine](./specs/SPEC-001.md) (`accepted`)
 - **7. Executable Conformance Suites**
   - [`CONF-001` — CONF-001: Swarma Board v2 Executable Conformance Vector Suite](./specs/CONF-001.md) (`accepted`)
 
@@ -40,77 +40,123 @@ Agentic Board (`github.com/relux-works/agentic-board`) MUST exist solely as a li
 
 ## 3. Normative Specifications (RFC 2119 / RFC 8174)
 
-### SPEC-001: Swarma Board Core Engine, Unified DataProvider, CLI & Haligward Skill Contract (v2)
+### SPEC-001: Agentic Board Domain & DAG Engine
 
-- **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `1` · **Revision:** `r1` (`rev_rboiebvdrdz345wtyiwmmzfqfq`)
+- **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r2` (`rev_4bfkmwdzad6vynwuswyjdx3o74`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `CONF-001`
 
-# SPEC-001: Swarma Board Core Engine, Unified DataProvider, CLI & Haligward Skill Contract (v2)
+# SPEC-001: Agentic Board Domain & DAG Engine
 
-## 1. Scope & Non-Goals
+## 1. Abstract, Scope & Non-Goals
 
-This specification defines the v2 data model, DAG planning engine, resource attachment contract, unified `DataProvider` interface (Local and Remote implementations), CLI, remote HTTP/Unix-socket server, and Haligward skill packaging for `swarma-board`.
+This specification defines the authoritative domain model, element hierarchy, closed 6-state finite state machine (FSM), DAG acyclicity invariants, atomic `Claim`/`Release` semantics, deterministic `Plan`/`Frontier`/`Diagnose` algorithms, resource validation rules, snapshot `Export`/`Import` invariants, optimistic CAS `Revision` semantics, and closed typed sentinel error contract for Agentic Board (`github.com/relux-works/agentic-board`).
 
-**Explicit Non-Goals (Permanently Removed):**
-- Agent session hosting (`tb-session`), spawn configs, model registries, and board-driven agent launching.
-- Single-trust-unit static OS policy files, policy-drift latches, Linux-only platform refusals, and `audit-export-dir` / `sshsig` maintenance subsystems.
-- Legacy PAX archive reverse-mapping importers, nested `modules/dataprovider` harnesses, and multi-minute fault-evidence test suites.
+**Scope:** Pure domain engine (`internal/model` and `internal/domain`) executing identically above any conforming `StorageBackend` and exposed through `DataProvider` (`SPEC-002`).
 
-## 2. Terminology & Rules
+**Explicit Non-Goals (Out of Scope):**
+- Filesystem storage layout, OS locking, and board discovery (`SPEC-002`).
+- HTTP/Unix wire framing, server lifecycle, and bearer authentication (`SPEC-003`).
+- CLI argument parsing, formatting, exit rendering, and skill packaging (`SPEC-004`).
+- External agent runtimes, supervised session hosts, process spawners, schedulers, and profile curators (abstract external callers only; e.g., a session host or developer shell invokes the CLI or `DataProvider`).
 
-The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", and "MAY" in this document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174).
+## 2. Terminology & Numbered Rule Inventory
 
-- **Element Types:** `epic`, `story`, `task`, `bug`.
-- **Hierarchy:** `epic` MUST NOT have a parent; `story` MAY have an `epic` parent; `task` and `bug` MAY have a `story` or `epic` parent (or be standalone).
-- **Element IDs:** Monotonic per-type sequential IDs (`EPIC-001`, `STORY-001`, `TASK-001`, `BUG-001`), zero-padded to at least 3 digits; lookups MUST be case-insensitive.
-- **Statuses (Closed 6-State Set):** `open`, `in_progress`, `review`, `blocked`, `done`, `cancelled`. Terminal states are `done` and `cancelled`.
-- **Priority (Closed 4-State Set):** `low`, `medium` (default), `high`, `critical`.
-- **Multi-Repo Product Scope:** Each element MAY carry an optional `repo` string (e.g., `backend`, `frontend`) plus `branch` and `commit_sha` fields to support one product-level board across multiple repositories and parallel Git worktrees.
-- **Board Auto-Discovery:** When `--store` and `SWARMA_BOARD_STORE` are unset, the CLI MUST search upward from `cwd` for `.swarma-board.json` or `.swarma-board/`. If not found and `cwd` is inside a linked Git worktree, the CLI MUST resolve the Git common directory's repository root and search upward from there.
+The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", and "MAY" in this document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174). Every rule is tagged `decided` or `open`; implementations MUST fail closed on any `open` rule.
 
-## 3. State Machine & Data Model
+- **`AB-DOM-001` [decided] — Element Types & Hierarchy:** Element `type` MUST belong to the closed set `{epic, story, task, bug}`. Parent hierarchy MUST obey: `epic` MUST NOT have a `parent_id`; `story` MAY have an `epic` parent; `task` and `bug` MAY have a `story` or `epic` parent (or be standalone). Invalid parent type or missing parent MUST fail with `invalid_parent`.
+- **`AB-DOM-002` [decided] — Monotonic Element IDs & Board Capacity:** Generated IDs MUST follow `fmt.Sprintf("%s-%03d", strings.ToUpper(type), n)` with per-type monotonic counter `1 <= n <= 99999999`. Valid IDs MUST match `^(EPIC|STORY|TASK|BUG)-[0-9]{1,8}$` with parsed numeric suffix `>= 1`. Lookups MUST be ASCII case-insensitive (`strings.EqualFold`) and persisted IDs MUST be canonical uppercase. A board MUST hold at most `MaxElements = 10000` elements; exceeding this cap MUST fail with `payload_too_large`; exhausting counter `99999999` MUST fail with `invalid_request`.
+- **`AB-DOM-003` [decided] — Project ID Grammar:** Project identifiers MUST match `^[a-z0-9][a-z0-9_-]{0,63}$`. Any non-matching project ID MUST fail with `invalid_request`.
+- **`AB-DOM-004` [decided] — Closed Status & Priority Sets:** Element `status` MUST belong to `{open, in_progress, review, blocked, done, cancelled}` where `{done, cancelled}` are terminal. Element `priority` MUST belong to `{low, medium, high, critical}` with default `medium` on `Create` when omitted (`""`). Priority ranking for ordering MUST be `critical (0) < high (1) < medium (2) < low (3)`.
+- **`AB-DOM-005` [decided] — Field Normalization & Hygiene:** `title`, checklist item `text`, and note `text` MUST be non-empty after `strings.TrimSpace`; empty/whitespace values MUST fail with `invalid_request`. Single-line metadata fields (`title`, `repo`, `assignee`, `branch`, `commit_sha`, `labels`, `note.author`) MUST NOT contain NUL (`\x00`) or raw `ESC` (`\x1b`); violations MUST fail with `invalid_request`. Labels MUST be trimmed, lowercased, deduplicated, and lexicographically sorted (`NormalizeLabels`). `blocked_by` MUST be canonical uppercase, deduplicated, and sorted (`UniqueSorted`). All timestamps MUST be UTC with monotonic clock stripped (`time.UTC().Round(0)`).
+- **`AB-DOM-006` [decided] — DAG Acyclicity & Hierarchy Disjointness:** On `Create`, `Update` (when `parent_id` changes), `Link`, and `Import`, the dependency graph MUST satisfy: (a) no empty blocker ID (`invalid_request`), (b) every `blocked_by` target exists (`not_found`), (c) no self-edge (`dependency_cycle`), (d) no edge between an element and its ancestor or descendant in the `parent_id` tree (`dependency_conflict`), and (e) zero strongly connected components of size `> 1` or self-loop via Tarjan's SCC algorithm (`dependency_cycle` with `details.cycles`).
+- **`AB-DOM-007` [decided] — Blocked Transition & Link Guards:** An element is **blocked** iff any ID in its `blocked_by` list is missing or has `status != done`. Transitioning an element's status to `in_progress`, `review`, or `done` while blocked MUST fail with `blocked`. Calling `Link(blockedID, blockerID)` when `blockedID` is already `done` and `blockerID` is not `done` MUST fail with `blocked`; calling `Link` when `blockerID` is `cancelled` MUST fail with `dependency_conflict`.
+- **`AB-DOM-008` [decided] — Delete Protection & Blob Cleanup:** `Delete(id)` MUST refuse with `dependency_conflict` and `details.blocking_ids` (sorted unique list) if any element has `parent_id == id` or lists `id` in `blocked_by`. When permitted, `Delete` removes the element and retires its file blobs strictly through the storage commit boundary.
+- **`AB-DOM-009` [decided] — Unlink Semantics & Graph Repair:** `Unlink(id, blockerID)` MUST reject empty `blockerID` with `invalid_request`. If `blockerID` (case-insensitive) is present in `el.BlockedBy`, `Unlink` MUST remove it even when the target is dangling, a self-edge, an ancestor/descendant, or another unrelated cycle exists (enabling recovery of damaged boards). If `blockerID` is NOT present in `el.BlockedBy`, `Unlink` MUST fail with `not_found` without advancing the revision.
+- **`AB-DOM-010` [decided] — Atomic `Claim` Semantics:** `Claim(id, in, expected)` MUST check in order: (1) `strings.TrimSpace(in.Assignee) == ""` or invalid control chars -> `invalid_request`; (2) `IsTerminal(el.Status)` -> `dependency_conflict`; (3) blocked -> `blocked`; (4) `el.Assignee != "" && el.Assignee != in.Assignee` -> `already_claimed` with `details.current_assignee`; (5) set `el.Assignee = in.Assignee`, set `el.Branch = in.Branch` when non-empty, transition `open`/`blocked` -> `in_progress` (preserving `in_progress`/`review`), append note (author = `in.Assignee`) when `in.Note != ""` (rejecting whitespace-only non-empty note with `invalid_request`).
+- **`AB-DOM-011` [decided] — Atomic `Release` Semantics:** `Release(id, in, expected)` MUST check in order: (1) `IsTerminal(el.Status)` -> `dependency_conflict`; (2) `in.Assignee != "" && el.Assignee != "" && el.Assignee != in.Assignee` -> `already_claimed` with `details.current_assignee`; (3) `in.Status` MUST be `""` (defaults to `open`), `open`, or `blocked`, else `invalid_request`; (4) clear `el.Assignee = ""`, set `el.Status = targetStatus`, append note when `in.Note != ""` (rejecting whitespace-only non-empty note with `invalid_request`).
+- **`AB-DOM-012` [decided] — Optimistic CAS `Revision`:** `BoardState.Revision` is a `uint64` starting at `0` on an empty newly initialized board and incremented by exactly `1` on every committed mutating operation. When `expected != nil && *expected != current`, the backend MUST refuse atomically with `revision_conflict` and `details: {"expected": uint64, "actual": uint64}` with zero state or blob mutations. A failed validation or mutation MUST NOT advance `Revision`. Revision `math.MaxUint64` overflow MUST fail with `storage_error`.
+- **`AB-DOM-013` [decided] — Deterministic `Plan` Computation:**
+  - **Scope resolution:** `ScopeID == ""` selects all elements; missing `ScopeID` fails with `not_found`; `epic`/`story` selects the node and all descendants via `parent_id`; `task`/`bug` selects its connected component across undirected `blocked_by`/`dependents` edges.
+  - **Health & Problems:** `Cycles` reports all Tarjan SCC cycles in the board sorted by smallest member ID (with sorted `Members`, canonical `Edges`, and deterministic `Chain`). `Problems` checks every in-scope element's `blocked_by` targets for `dangling`, `out_of_scope`, `cancelled_blocker`, and `done_with_active_blocker` (element `done` with non-terminal blocker). `Usable` is `len(Cycles) == 0 && len(Problems) == 0`.
+  - **Phase scheduling (Kahn's algorithm):** Exclude elements outside scope; when `Active == true`, exclude terminal elements (`done` and `cancelled`) and filter satisfied `done` blockers out of each returned element's `BlockedBy` copy. Exclude pure container nodes (`epic`/`story` with `>= 1` child AND zero `blockers` AND zero `dependents`); retain containers that participate in explicit dependency edges so constraints are never silently dropped. Each phase sorts its elements by ID ascending.
+  - **Critical path:** Longest directed dependency chain within the scheduled phase order, breaking ties deterministically by lexicographically smallest element ID sequence from start to end.
+- **`AB-DOM-014` [decided] — Deterministic `Frontier` Computation:** Non-empty `opts.Type` MUST be validated (`invalid_request`). Selects all elements where `!IsTerminal(status)`, `!blocked(el)`, `(opts.IncludeAssigned || el.Assignee == "")`, matching `opts.Type` and `opts.Repo`, and actionable (`task`, `bug`, or childless `story`). `OnCriticalPath` is computed against `Plan{Active: true}`. `BlocksCount` counts direct non-terminal dependents. Sorted by `PriorityRank` asc, then `OnCriticalPath` (`true` before `false`), then `ID` asc. MUST return non-nil empty slice `[]FrontierItem{}` when zero items match.
+- **`AB-DOM-015` [decided] — `List` Validation & Filtering:** Non-empty `filter.Type` and `filter.Status` MUST be validated (`invalid_request`). Filters match `Type`, `Status`, case-insensitive `ParentID`, exact `Repo`, exact `Assignee`, normalized lowercase `Label`, case-insensitive substring `Search` across `ID`, `Title`, `Description`, `AcceptanceCriteria`, and `Blocked *bool`. Results MUST be sorted by canonical `ID` asc and return non-nil empty slice `[]Element{}` when empty.
+- **`AB-DOM-016` [decided] — Full-Graph `Diagnose`:** Inspects the entire board under a consistent snapshot: reports `Cycles` (Tarjan SCC), `Problems` (`dangling`, `cancelled_blocker`, `done_with_active_blocker`, `invalid_parent`, `missing_blob`, `corrupt_blob` when blob SHA-256 differs from `resource.sha256`), and `Warnings` (`in_progress_without_assignee`). `Healthy` is `len(Cycles) == 0 && len(Problems) == 0`.
+- **`AB-DOM-017` [decided] — Resource Name & Link URI Validation:**
+  - `ValidateResourceName(name)`: MUST be `1..255` valid UTF-8 bytes; MUST NOT have leading/trailing whitespace (`strings.TrimSpace(name) != name`), leading/trailing `/`, `\`, NUL, or any Unicode control character; no path segment may be `""`, `"."`, or `".."`; MUST equal `path.Clean(name)`. Failure returns `invalid_resource`.
+  - `ValidateLinkURI(raw)`: MUST be `1..2048` valid UTF-8 bytes; MUST NOT have leading/trailing whitespace, NUL, or any Unicode control character. If containing `"://"`, scheme MUST be `http`, `https`, or `file`; `http`/`https` MUST have non-empty `Host`; `file` MUST have non-empty `Path`. Otherwise, it is a repo-relative POSIX path: MUST NOT start with `/`, contain `\`, contain `:` in its first path segment (rejecting `javascript:`, `data:`, drive-letter smuggling), or contain `""`, `"."`, or `".."` segments. Failure returns `invalid_resource`.
+- **`AB-DOM-018` [decided] — Resource Operations & Limits:** `AttachResource` validates name and kind (`file` or `link`, else `invalid_resource`). For `file`, `content` MUST be non-nil (`invalid_resource`) and `<= MaxResourceBytes` (`16 MiB`, else `payload_too_large`); computes lowercase hex SHA-256 and exact byte `size`. Replacing an existing resource of the same name replaces metadata and retires superseded blob on commit. `ListResources` MUST return non-nil empty slice `[]Resource{}` when empty. `ReadResource` returns metadata and an `io.ReadCloser` yielding exact bytes (for `file`) or exact `URI` string (for `link`). `RemoveResource` removes metadata and retires file blob (missing resource -> `not_found`).
+- **`AB-DOM-019` [decided] — Snapshot `Export` & `Import`:** `Export` captures `Project`, `SchemaVersion` (`2`), `Revision`, `Counters`, `Elements`, and non-nil `Blobs` map keyed `<UPPER_ID>/<name>` (verifying blob readability under snapshot lock). `Import` validates: `ValidProjectID(snap.Project)` AND `snap.Project == current.Project` (`invalid_request`), `snap.SchemaVersion == 2` (`invalid_request`), `len(Elements) <= MaxElements` (`payload_too_large`), valid counters `<= 99999999`, unique valid canonical IDs matching element type prefix, valid statuses/priorities/titles/labels/checklists/notes/resources, exact SHA-256 and `size` for every file blob, each blob `<= MaxResourceBytes` (`16 MiB`), total decoded snapshot blob bytes `<= MaxSnapshotBlobsBytes` (`24 MiB`, else `payload_too_large`), zero extraneous blobs (`invalid_resource`), and full DAG validity. On commit, `Import` preserves `CreatedAt`, replaces elements/counters/blobs atomically, and increments `Revision` by `1`.
+- **`AB-DOM-020` [decided] — Closed Typed Sentinel Errors:** Every domain/storage/wire/CLI error MUST wrap or be `*model.Error` carrying a closed `Code`, human-readable `Message`, and optional `Details map[string]any`. `*model.Error` MUST implement `Is(target error) bool` matching on `Code` against exported closed sentinel variables (`ErrInvalidRequest`, `ErrNotFound`, ..., `ErrUnhealthyBoard`) so callers always classify errors via `errors.Is` and `errors.As` (never string matching).
 
-- **Element Record:** `id`, `type`, `title`, `description`, `acceptance_criteria`, `status`, `priority`, `parent_id`, `repo`, `assignee`, `branch`, `commit_sha`, `labels[]`, `blocked_by[]`, `checklist[{text,done}]`, `notes[{id,author,text,created_at}]`, `resources[{name,kind,uri,sha256,size,description,created_at}]`, `created_at`, `updated_at` (all timestamps UTC RFC3339).
-- **DAG Invariants:** Self-edges, duplicate edges, ancestor/descendant edges, and dependency cycles MUST be rejected atomically (`dependency_cycle` / `dependency_conflict`). Transitioning a node to `in_progress`, `review`, or `done` while any `blocked_by` target is not `done` MUST be rejected (`blocked`). Deleting an element with children or incoming `blocked_by` references MUST be rejected (`dependency_conflict`).
-- **Concurrent Claim Semantics:** `Claim(id, assignee, branch, note, expectedRev)` MUST atomically verify the element is not terminal, not blocked, and either unassigned or already assigned to `assignee`; otherwise it MUST refuse with `already_claimed` / `blocked` / `revision_conflict` (CLI exit 4).
-- **Planning & Diagnostics:**
-  - `Frontier`: all non-terminal, unblocked actionable elements (tasks, bugs, or childless stories), sorted by priority (`critical` > `high` > `medium` > `low`), critical-path membership, then ID.
-  - `Plan`: deterministic topological phases (Kahn's algorithm), longest critical path, and full-graph diagnostics (Tarjan SCC cycles, dangling edges, cancelled blockers, done-with-active-blocker). Unusable plans MUST report `usable: false` and CLI exit 1.
-- **Resource Attachments:** `kind="file"` stores immutable content-hashed bytes inside the `DataProvider` (max 16 MiB); `kind="link"` stores an external URL or repo-relative path. Resource names MUST be clean POSIX relative paths (no `..`, leading `/`, `\`, NUL, or control chars).
+## 3. State Machine, Verdict Semantics & Data Model
 
-## 4. Closed Wire, CLI, Config & Packaging Contract
+### Status Transition Matrix
 
-- **Unified `DataProvider` Interface:** `Info`, `List`, `Get`, `Create`, `Update`, `Delete`, `Link`, `Unlink`, `Claim`, `Release`, `AddNote`, `ChecklistOp`, `AttachResource`, `ListResources`, `ReadResource`, `RemoveResource`, `Plan`, `Frontier`, `Diagnose`, `Export`, `Import`, `Close`.
-- **Local `DataProvider`:** Directory `.swarma-board/` containing `board.json`, `board.lock` (OS `flock` shared/exclusive locking with bounded wait), and `resources/<ELEMENT-ID>/<safe-rel-path>`. All `board.json` writes MUST use temp-file + `fsync` + atomic `os.Rename` and monotonically increment `revision` (uint64) with optional CAS `If-Match`.
-- **Remote `DataProvider` & `swarma-board-server`:** Serves `/v1/health`, `/v1/version`, `/v1/projects`, and `/v1/projects/{project}/{info,elements,elements/{id},elements/{id}/claim,elements/{id}/release,elements/{id}/links,elements/{id}/notes,elements/{id}/checklist,elements/{id}/resources,elements/{id}/resources/{name...},plan,frontier,diagnose,export,import}` over loopback HTTP (`--listen`) and/or Unix socket (`--unix-socket`, mode `0600`), using `ETag: "rev-N"` / `If-Match: "rev-N"`.
-- **Closed Error Codes & CLI Exit Codes:**
-  - `0`: success
-  - `1`: internal/transport error, unusable plan, or failed diagnose
-  - `2`: invalid CLI usage, bad config, validation/query error (`invalid_request`, `invalid_parent`, `invalid_resource`)
-  - `3`: authentication/authorization refusal (`unauthorized`, `forbidden`)
-  - `4`: conflict / precondition failure (`not_found`, `already_exists`, `already_claimed`, `blocked`, `dependency_cycle`, `dependency_conflict`, `revision_conflict`)
-- **CLI Commands:** `init`, `info`, `add`, `show`/`get`, `list`/`ls`, `update`, `status`, `claim`, `release`, `link`, `unlink`, `note`, `check`, `rm`, `resource` (`add|link|list|get|rm`), `frontier`, `plan`, `diagnose`, `export`, `import`, `version`. Global flags: `--store`, `--project`, `--token`, `--if-match`, `--json`.
-- **Haligward Skill Manifest (`agent-skill.json`):** Schema version 8, `build_roots: ["tools/swarma-board"]`, `commands` exporting `swarma-board` and `swarma-board-server` via `go-v1` (zero external dependencies), `files.include` + `files.exclude: ["**/*_test.go"]`, root `SKILL.md` + `references/`.
+| Operation | From Status | Guard | Next Status | Error on Failure |
+| --- | --- | --- | --- | --- |
+| `Create` | *(new)* | Valid type/title/priority/parent/DAG | `open` | `invalid_request` / `invalid_parent` / `not_found` / `dependency_cycle` / `dependency_conflict` / `payload_too_large` |
+| `Update` (status) | any | `target in {in_progress,review,done}` -> `!blocked` | `target` | `invalid_request` / `blocked` |
+| `Claim` | `open`, `blocked` | `!blocked`, assignee empty or equal | `in_progress` | `invalid_request` / `blocked` / `already_claimed` |
+| `Claim` | `in_progress`, `review` | `!blocked`, assignee empty or equal | *(unchanged)* | `invalid_request` / `blocked` / `already_claimed` |
+| `Claim` | `done`, `cancelled` | *(forbidden)* | *(unchanged)* | `dependency_conflict` |
+| `Release` | `open`, `in_progress`, `review`, `blocked` | `in.Assignee == ""` or matches current; target `""`/`open`/`blocked` | `open` (default) or `blocked` | `invalid_request` / `already_claimed` |
+| `Release` | `done`, `cancelled` | *(forbidden)* | *(unchanged)* | `dependency_conflict` |
 
-## 5. Honest Threat Model
+### Core Data Model
 
-- Local mode assumes processes able to write `.swarma-board/` belong to the same trusted local developer/agent workspace; `flock` + atomic rename + CAS protect against concurrent corruption and double-claiming, not hostile same-UID adversaries.
-- Remote server MUST refuse non-loopback TCP binds unless `--token` / `SWARMA_BOARD_TOKEN` is explicitly set (fail-closed) and MUST compare bearer tokens in constant time (`crypto/subtle.ConstantTimeCompare`).
-- All project IDs (`^[a-z0-9][a-z0-9_-]{0,63}$`) and resource paths MUST be validated against traversal and symlinks before any filesystem access. Request JSON and resource payloads are strictly bounded (16 MiB).
+- `BoardState`: `{project, schema_version(2), revision(uint64), counters(map[type]uint64), elements([]Element), created_at, updated_at}`.
+- `Element`: `{id, type, title, description, acceptance_criteria, status, priority, parent_id, repo, assignee, branch, commit_sha, labels[], blocked_by[], checklist[{text,done}], notes[{id,author,text,created_at}], resources[{name,kind,uri,sha256,size,description,created_at}], created_at, updated_at}`.
+- `Plan`: `{scope_id, active, usable, total_elements, total_phases, phases[{phase, elements}], critical_path[], cycles[], problems[]}`.
+- `FrontierItem`: `{element, on_critical_path, blocks_count}`.
+- `DiagnoseReport`: `{healthy, revision, cycles[], problems[], warnings[]}`.
+- `Snapshot`: `{project, schema_version(2), revision, counters, elements[], blobs(map[string][]byte)}`.
 
-## 6. Conformance Matrix
+## 4. Closed Contract & Deterministic Refusal Codes
 
-| ID | Verification Area | Target |
-| --- | --- | --- |
-| C1 | CRUD, hierarchy, 6-state lifecycle, labels, repo/branch/commit fields | Local + Remote HTTP + Remote Unix |
-| C2 | DAG edges, cycle rejection (Tarjan SCC), blocked guards, delete protection | Local + Remote HTTP + Remote Unix |
-| C3 | Frontier ordering, topological phases, critical path, diagnose problems | Local + Remote HTTP + Remote Unix |
-| C4 | Atomic `claim`/`release` + CAS `--if-match` under concurrent goroutines & processes | Local + Remote HTTP + Remote Unix |
-| C5 | Managed file blobs (SHA-256 round-trip, traversal refusal) + link attachments | Local + Remote HTTP + Remote Unix |
-| C6 | Board auto-discovery across nested sub-repos & linked Git worktrees | Local CLI |
-| C7 | Non-loopback token enforcement, bearer auth, export/import round-trip | Remote Server + CLI |
-| C8 | `haligward skill check .` + isolated `haligward` profile install & execution | Haligward Packaging |
+| Code Constant | String Code | Sentinel Var | HTTP Status | CLI Exit | Typical Cause |
+| --- | --- | --- | --- | --- | --- |
+| `CodeInvalidRequest` | `invalid_request` | `ErrInvalidRequest` | `400` | `2` | Bad args, syntax, filter, empty field, project mismatch |
+| `CodeInvalidParent` | `invalid_parent` | `ErrInvalidParent` | `400` | `2` | Hierarchy violation or missing parent |
+| `CodeInvalidResource` | `invalid_resource` | `ErrInvalidResource` | `400` | `2` | Unsafe resource name/URI, nil file content, symlink, blob mismatch |
+| `CodeUnauthorized` | `unauthorized` | `ErrUnauthorized` | `401` | `3` | Missing/invalid bearer token |
+| `CodeForbidden` | `forbidden` | `ErrForbidden` | `403` | `3` | Forbidden action |
+| `CodeNotFound` | `not_found` | `ErrNotFound` | `404` | `4` | Missing project, element, resource, or link |
+| `CodeAlreadyExists` | `already_exists` | `ErrAlreadyExists` | `409` | `4` | Duplicate board/project/ID |
+| `CodeAlreadyClaimed` | `already_claimed` | `ErrAlreadyClaimed` | `409` | `4` | Claim/release by non-owner (`details.current_assignee`) |
+| `CodeBlocked` | `blocked` | `ErrBlocked` | `409` | `4` | Active unfinished blockers prevent transition/claim/link |
+| `CodeDependencyCycle` | `dependency_cycle` | `ErrDependencyCycle` | `409` | `4` | Self-edge or Tarjan SCC cycle (`details.cycles`) |
+| `CodeDependencyConflict` | `dependency_conflict` | `ErrDependencyConflict` | `409` | `4` | Delete with refs, hierarchy edge, terminal claim/release, cancelled blocker |
+| `CodeRevisionConflict` | `revision_conflict` | `ErrRevisionConflict` | `412` | `4` | CAS `expected != actual` (`details.expected`, `details.actual`) |
+| `CodePayloadTooLarge` | `payload_too_large` | `ErrPayloadTooLarge` | `413` | `1` | Resource >16 MiB, snapshot blobs >24 MiB, body >cap, >10000 elements |
+| `CodeStorageError` | `storage_error` | `ErrStorageError` | `500` | `1` | Corrupt manifest, I/O error, revision overflow |
+| `CodeTransportError` | `transport_error` | `ErrTransportError` | `500` | `1` | Network/socket/decode transport failure |
+| `CodeUnavailable` | `unavailable` | `ErrUnavailable` | `503` | `1` | Lock wait timeout or unavailable backend |
+| `CodeUnusablePlan` | `unusable_plan` | `ErrUnusablePlan` | `500` | `1` | `Plan.Usable == false` (CLI exit after printing report) |
+| `CodeUnhealthyBoard` | `unhealthy_board` | `ErrUnhealthyBoard` | `500` | `1` | `DiagnoseReport.Healthy == false` (CLI exit after printing report) |
+
+## 5. Honest Threat Model & Security Invariants
+
+- **Bounded Memory & CPU:** Element counts (`10000`), single resource sizes (`16 MiB`), snapshot total blob bytes (`24 MiB`), name lengths (`255 B`), and link URIs (`2048 B`) are capped prior to costly allocation or graph validation.
+- **Scheme & Path Smuggling Refusal:** Rejecting relative URIs with `:` in the first segment blocks `javascript:`, `data:`, and Windows drive-path smuggling; strict POSIX canonical path validation blocks `..`, `.`, `\`, leading/trailing whitespace, NUL, and control characters before storage access.
+- **No Silent Repair:** `Import`, `List`, `Frontier`, `Claim`, `Release`, and `Link` fail closed on invalid enum values, cross-project snapshots, and mismatched SHA-256 digests instead of silently dropping or coercing data.
+- **Out of Scope:** The domain engine trusts the `StorageBackend` to enforce mutual exclusion and crash-safe persistence (`SPEC-002`) and the transport server to authenticate callers (`SPEC-003`).
+
+## 6. Conformance Matrix & Verification Gates
+
+| Vector ID | Governing Rules | Positive & Negative Verification | Execution Target |
+| --- | --- | --- | --- |
+| `CONF-001-V1` | `AB-DOM-001..005` | Hierarchy, IDs, case-insensitivity, capacity, control-char/empty rejections | `internal/domain`, `internal/conformance` (Local + HTTP + Unix) |
+| `CONF-001-V2` | `AB-DOM-006..009` | Tarjan cycles, self-edges, ancestry edges, blocked transitions, delete conflict, `Unlink` repair & missing-edge `not_found` | `internal/domain`, `internal/conformance` |
+| `CONF-001-V3` | `AB-DOM-010..012` | `Claim`/`Release` FSM (incl. terminal refusal), concurrent claim race, CAS `revision_conflict` | `internal/domain`, `internal/conformance` |
+| `CONF-001-V4` | `AB-DOM-013..016` | `Plan` (scope, active hides cancelled, container edges, critical path tie-break), `Frontier`, `List` invalid-filter refusal, `Diagnose` (`corrupt_blob`/`missing_blob`) | `internal/domain`, `internal/conformance` |
+| `CONF-001-V5` | `AB-DOM-017..020` | Resource name/URI fuzzing & smuggling refusal, `Export`/`Import` project-mismatch & total-blob cap, `errors.Is`/`errors.As` sentinels | `internal/domain`, `internal/model`, `internal/conformance` |
+
+**Verification Gates (`CONF-001`):** `go vet ./...`, `go test -race -count=1 ./...`, bounded native fuzzers (`FuzzValidateElementID`, `FuzzValidateResourceName`, `FuzzValidateLinkURI`, `FuzzValidateSnapshot`), and targeted native Go mutation gate (`mutgate`, 100% kill-rate on DAG cycle, hierarchy, blocked guard, terminal claim/release, CAS, and validation guards).
+
+**Approximation Ledger:** Pure Go unit/differential/fuzz/mutation verification covers finite randomized inputs and targeted guard mutations rather than unbounded formal theorem proving; deterministic Tarjan/Kahn/critical-path tie-breaking is verified against exact fixtures and differential backends.
 
 ---
 
