@@ -1,5 +1,5 @@
 {
-  "board_seq": 166,
+  "board_seq": 168,
   "edges": [
     {
       "kind": "supports",
@@ -84,8 +84,8 @@
       "entity_id": "ent_3ererxnbqsp2ces6kkzjqsqwim",
       "file": "specs/SPEC-004.md",
       "key": "SPEC-004",
-      "rev_id": "rev_5l72uyp7ts32d4fi2eizyq23fy",
-      "rev_no": 2,
+      "rev_id": "rev_km6ruzbjsy2zawxhcebdt4cujy",
+      "rev_no": 3,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-004: Remote Wire Protocol & Server",
@@ -135,7 +135,7 @@
       "rev_id": "rev_f57el2zb7lv6754swzjj44wp5q",
       "rev_no": 2,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-003: Remote Wire Protocol & Server Executable Conformance Suite",
       "type": "conformance"
     },
