@@ -1,7 +1,7 @@
 # Agentic Board — Unified Compiled Specification
 
 - **Project ID:** `proj_sengezwgd2gov3hi5bu5qx3d2e`
-- **Board Sequence (`board_seq`):** `187`
+- **Board Sequence (`board_seq`):** `189`
 - **Published Nodes:** `9` (`8` support edges)
 
 ## Table of Contents
@@ -535,7 +535,7 @@ os.Args[1:]
 
 ### CONF-001: Domain & DAG Engine Executable Conformance Suite
 
-- **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r4` (`rev_mn2ss74srzaukzdwysjr2mu7yq`)
+- **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r5` (`rev_qdczdxwdu5gaepopdcihyfv6pa`)
 - **Grounded On:** `SPEC-001`
 
 # CONF-001: Domain & DAG Engine Executable Conformance Suite
@@ -565,7 +565,7 @@ os.Args[1:]
 ## 3. Bounded Fuzz & 100%-Kill Mutation Targets
 
 - **Fuzz Targets:** `FuzzValidateElementID`, `FuzzValidateResourceName`, `FuzzValidateLinkURI` (`internal/model`), `FuzzValidateSnapshot` (`internal/domain`).
-- **Mutation Gate Execution Contract (`mutgate` — Non-Vacuous 100% Kill-Rate):** Fixed nonempty registry (`>= 20` uniquely named mutants spanning `SPEC-001`, `SPEC-003`, `SPEC-004`, `SPEC-005`), each paired with an exact package AND exact named killing test function (`TestName`). Runner MUST: (1) verify clean baseline passes `go test -count=1 ./...` AND verify each mutant's named `TestName` passes (`--- PASS: <TestName>`) in an equivalent unmutated isolated workspace, (2) verify every mutant's source anchor matches exact count `== 1`, (3) copy module into an isolated `0700` temp workspace per mutant and verify mutant compiles cleanly (`go test -c` — compilation error is a gate FAILURE, never a kill), (4) run `-run ^<TestName>$` with `-v` and require that exact named test to appear as `--- FAIL: <TestName>` within bounded timeout (rejecting unrelated fixture failures or missing test execution), (5) fail the gate if ANY mutant is skipped, unmatched, uncompilable, timed out, or survives (`killed == total && total >= 20`).
+- **Mutation Gate Execution Contract (`mutgate` — Non-Vacuous 100% Kill-Rate):** Fixed nonempty registry (`>= 20` uniquely named mutants spanning `SPEC-001`, `SPEC-003`, `SPEC-004`, `SPEC-005`), each paired with an exact package, an exact single-purpose test function (`TestName`), AND a unique killing-assertion marker (`MUTATION_KILL:<mutant-id>` emitted ONLY by the specific guard assertion on failure, never by fixture setup). Runner MUST: (1) verify clean baseline passes `go test -count=1 ./...` AND verify each mutant's named `TestName` passes (`--- PASS: <TestName>`) in an equivalent unmutated isolated workspace, (2) verify every mutant's source anchor matches exact count `== 1`, (3) copy module into an isolated `0700` temp workspace per mutant and verify mutant compiles cleanly (`go test -c` — compilation error is a gate FAILURE, never a kill), (4) run `-run ^<TestName>$` with `-v` and require BOTH `--- FAIL: <TestName>` AND the exact unique marker `MUTATION_KILL:<mutant-id>` within bounded timeout (rejecting unrelated fixture failures or missing assertion markers), (5) fail the gate if ANY mutant is skipped, unmatched, uncompilable, timed out, fails without its unique marker, or survives (`killed == total && total >= 20`).
 - **Mutation Targets (`CONF-001` subset):**
   1. `internal/model/validate.go`: `AllowedParent` epic/story/task guards; `ValidateResourceName` traversal/whitespace checks; `ValidateLinkURI` scheme-smuggling (`:` in first segment) & `..` checks; `ValidElementID` zero-ordinal check.
   2. `internal/domain/graph.go`: Tarjan SCC self-edge & multi-node cycle check; `blocked()` non-done guard; `checkAncestry()` ancestor/descendant guard; `Plan` `Active` terminal (`done`/`cancelled`) filter.
