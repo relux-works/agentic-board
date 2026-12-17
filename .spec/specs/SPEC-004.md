@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=SPEC-004 type=spec state=accepted rev_no=3 rev_id=rev_km6ruzbjsy2zawxhcebdt4cujy -->
+<!-- axiloom-spec-sync: key=SPEC-004 type=spec state=accepted rev_no=4 rev_id=rev_r4ordolnmzggeglr6npx333guu -->
 
-> **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_km6ruzbjsy2zawxhcebdt4cujy`)
+> **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r4` (`rev_r4ordolnmzggeglr6npx333guu`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 > **Supports:** [CONF-003](./CONF-003.md)
 
@@ -42,7 +42,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", and "MAY" in th
   - `ListenAndServe` MUST support graceful `Shutdown` on `ctx.Done()`, drain active requests within a bounded deadline (`10s`), and wait (`sync.WaitGroup`) for all listener `Serve` goroutines to exit before returning (zero goroutine leaks).
 - **`AB-REM-006` [decided] — Pre-Storage Validation, Strict JSON Decoding & Uniform Error Envelope:**
   - Route parameters, `If-Match`, query params, body caps, and strict JSON decoding MUST execute BEFORE calling `OpenProject` (so malformed requests never touch disk or open stores).
-  - All JSON request bodies (including `PUT .../resources/{name...}` link payloads and `POST .../import`) MUST pass through one centralized strict decoder: reject duplicate object keys at every nesting level, reject unknown fields (`DisallowUnknownFields`), reject `null`/non-object/empty/trailing tokens -> else HTTP `400 invalid_request`.
+  - All JSON request bodies (including `PUT .../resources/{name...}` link payloads and `POST .../import`) MUST pass through one centralized strict decoder: reject duplicate object keys including case-folded aliases (e.g. `"elements"` + `"Elements"`) and enforce exact canonical field names at every nesting level (for map fields such as `blobs`, reject duplicate exact keys; for struct fields, require exact canonical lowercase names so two JSON keys can never bind to the same struct destination), reject unknown fields (`DisallowUnknownFields`), reject `null`/non-object/empty/trailing tokens -> else HTTP `400 invalid_request`.
   - Every non-2xx response MUST set `Content-Type: application/json` and serialize `{"error":{"code":...,"message":...,"details":...}}` (omitting the body on `HEAD` requests while keeping status and headers). Untyped internal storage/OS errors MUST be sanitized so server host filesystem paths are NEVER echoed in wire error messages.
   - `remote.Client` MUST decode error envelopes with `UseNumber()`, normalize ALL revision `Details` fields (`expected`, `actual`, and `revision`) to `uint64` (preserving revisions `> 2^53`), return `Revision == 0` on every error (including post-publication `commit_uncertain`/`committed` errors), and return `ctx.Err()` untouched when caller context cancels/expires.
 - **`AB-REM-007` [decided] — Redirect-Free Path Hygiene, Project Identity & `data-dir` Containment:**
