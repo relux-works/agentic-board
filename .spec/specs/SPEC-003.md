@@ -1,9 +1,9 @@
-<!-- axiloom-spec-sync: key=SPEC-003 type=spec state=accepted rev_no=1 rev_id=rev_kqf67uqv43zp5krisxkcb343pi -->
+<!-- axiloom-spec-sync: key=SPEC-003 type=spec state=accepted rev_no=2 rev_id=rev_al3egijksdxrsmesbajq5zrsfe -->
 
-> **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_kqf67uqv43zp5krisxkcb343pi`)
+> **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_al3egijksdxrsmesbajq5zrsfe`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 
-# SPEC-002: DataProvider Interface & LocalFS Storage
+# SPEC-003: DataProvider Interface & LocalFS Storage
 
 ## 1. Abstract, Scope & Non-Goals
 
@@ -13,7 +13,7 @@ This specification defines the single unified 22-method `DataProvider` interface
 
 **Explicit Non-Goals (Out of Scope):**
 - Application-level write-ahead logs (WALs) or `.blob-transaction` undo journals (explicitly replaced by immutable content-addressed blobs + ordered atomic manifest commit).
-- Network transport, HTTP/Unix serving, and bearer authentication (`SPEC-003`).
+- Network transport, HTTP/Unix serving, and bearer authentication (`SPEC-004`).
 - Defending against a hostile adversary running under the same OS UID with write access to the local filesystem (trusted local developer/workspace boundary).
 - External agent runtimes or session hosts (abstract external callers only).
 

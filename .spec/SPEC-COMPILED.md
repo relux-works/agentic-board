@@ -1,7 +1,7 @@
 # Agentic Board — Unified Compiled Specification
 
 - **Project ID:** `proj_sengezwgd2gov3hi5bu5qx3d2e`
-- **Board Sequence (`board_seq`):** `86`
+- **Board Sequence (`board_seq`):** `88`
 - **Published Nodes:** `4` (`3` support edges)
 
 ## Table of Contents
@@ -10,7 +10,7 @@
   - [`AXIOM-001` — AXIOM-001: Lightweight Product-Level DAG & Dual-Mode DataProvider Principle](./specs/AXIOM-001.md) (`accepted`)
 - **3. Normative Specifications (RFC 2119 / RFC 8174)**
   - [`SPEC-001` — SPEC-001: Agentic Board Domain & DAG Engine](./specs/SPEC-001.md) (`accepted`)
-  - [`SPEC-003` — SPEC-002: DataProvider Interface & LocalFS Storage](./specs/SPEC-003.md) (`accepted`)
+  - [`SPEC-003` — SPEC-003: DataProvider Interface & LocalFS Storage](./specs/SPEC-003.md) (`accepted`)
 - **7. Executable Conformance Suites**
   - [`CONF-001` — CONF-001: Swarma Board v2 Executable Conformance Vector Suite](./specs/CONF-001.md) (`accepted`)
 
@@ -161,12 +161,12 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", and "MAY" in th
 
 ---
 
-### SPEC-002: DataProvider Interface & LocalFS Storage
+### SPEC-003: DataProvider Interface & LocalFS Storage
 
-- **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r1` (`rev_kqf67uqv43zp5krisxkcb343pi`)
+- **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r2` (`rev_al3egijksdxrsmesbajq5zrsfe`)
 - **Grounded On:** `AXIOM-001`
 
-# SPEC-002: DataProvider Interface & LocalFS Storage
+# SPEC-003: DataProvider Interface & LocalFS Storage
 
 ## 1. Abstract, Scope & Non-Goals
 
@@ -176,7 +176,7 @@ This specification defines the single unified 22-method `DataProvider` interface
 
 **Explicit Non-Goals (Out of Scope):**
 - Application-level write-ahead logs (WALs) or `.blob-transaction` undo journals (explicitly replaced by immutable content-addressed blobs + ordered atomic manifest commit).
-- Network transport, HTTP/Unix serving, and bearer authentication (`SPEC-003`).
+- Network transport, HTTP/Unix serving, and bearer authentication (`SPEC-004`).
 - Defending against a hostile adversary running under the same OS UID with write access to the local filesystem (trusted local developer/workspace boundary).
 - External agent runtimes or session hosts (abstract external callers only).
 
