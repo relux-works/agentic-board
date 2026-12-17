@@ -25,7 +25,7 @@ func bounded(r io.Reader) ([]byte, error) {
 }
 
 func readBytes(ctx context.Context, b BlobReader, sha string) ([]byte, error) {
-	r, err := b.ReadBlob(ctx, sha)
+	r, err := b.ReadBlob(ctx, sha, -1)
 	if err != nil {
 		return nil, err
 	}
@@ -135,10 +135,10 @@ func (e *Engine) ReadResource(ctx context.Context, id, name string) (model.Resou
 			r = io.NopCloser(strings.NewReader(res.URI))
 			return nil
 		case model.ResourceKindFile:
-			if !model.ValidSHA256(res.SHA256) {
-				return model.NewError(model.CodeStorageError, "corrupt resource digest metadata")
+			if !model.ValidSHA256(res.SHA256) || res.Size < 0 || res.Size > model.MaxResourceBytes {
+				return model.NewError(model.CodeStorageError, "corrupt resource metadata")
 			}
-			r, err = b.ReadBlob(ctx, res.SHA256)
+			r, err = b.ReadBlob(ctx, res.SHA256, res.Size)
 			return err
 		default:
 			return model.NewError(model.CodeInvalidResource, "unknown resource kind")
@@ -318,10 +318,10 @@ func ValidateSnapshot(snap model.Snapshot) (model.BoardState, map[string][]byte,
 			s.Counters[el.Type] = ordinal
 		}
 		for j, b := range el.BlockedBy {
-			if strings.TrimSpace(b) == "" {
-				return model.BoardState{}, nil, invalid("empty blocker ID in snapshot")
+			if _, _, ok := model.ParseCanonicalElementID(b); !ok {
+				return model.BoardState{}, nil, invalid("non-canonical blocker ID in snapshot")
 			}
-			el.BlockedBy[j] = key(b)
+			el.BlockedBy[j] = b
 		}
 		el.BlockedBy = model.UniqueSorted(el.BlockedBy)
 		el.Labels = model.NormalizeLabels(el.Labels)

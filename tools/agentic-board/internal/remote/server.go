@@ -191,16 +191,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	r = r.WithContext(ctx)
 
-	// 3. Redirect-free raw path validation & dispatch.
+	// 3. Redirect-free raw path validation & centralized strict query parsing.
 	segs, err := ParseWirePath(r.URL.EscapedPath())
 	if err != nil {
 		writeError(w, r, err)
 		return
 	}
-	s.dispatch(w, r, segs)
+	params, err := parseStrictQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	s.dispatch(w, r, segs, params)
 }
 
-func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, segs []string) {
+func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, segs []string, params url.Values) {
 	if len(segs) < 2 || segs[0] != "v1" {
 		writeError(w, r, model.NewError(model.CodeNotFound, "route not found"))
 		return
@@ -215,6 +220,14 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, segs []string)
 			writeMethodNotAllowed(w, r, "GET")
 			return
 		}
+		if err := requireQueryKeys(params); err != nil {
+			writeError(w, r, err)
+			return
+		}
+		if _, _, err := prepareBody(w, r, model.MaxJSONBytes); err != nil {
+			writeError(w, r, err)
+			return
+		}
 		writeJSON(w, r, http.StatusOK, map[string]string{"status": "ok"})
 		return
 	case "version":
@@ -226,12 +239,28 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, segs []string)
 			writeMethodNotAllowed(w, r, "GET")
 			return
 		}
+		if err := requireQueryKeys(params); err != nil {
+			writeError(w, r, err)
+			return
+		}
+		if _, _, err := prepareBody(w, r, model.MaxJSONBytes); err != nil {
+			writeError(w, r, err)
+			return
+		}
 		writeJSON(w, r, http.StatusOK, model.ServerVersion{Product: "agentic-board", Commit: s.opts.Commit, APIVersion: "v1"})
 		return
 	case "projects":
 		if len(segs) == 2 {
+			if err := requireQueryKeys(params); err != nil {
+				writeError(w, r, err)
+				return
+			}
 			switch r.Method {
 			case http.MethodGet:
+				if _, _, err := prepareBody(w, r, model.MaxJSONBytes); err != nil {
+					writeError(w, r, err)
+					return
+				}
 				s.handleListProjects(w, r)
 			case http.MethodPost:
 				s.handleCreateProject(w, r)
@@ -249,7 +278,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, segs []string)
 			writeError(w, r, model.NewError(model.CodeNotFound, "route not found"))
 			return
 		}
-		s.dispatchProject(w, r, project, segs[3:])
+		s.dispatchProject(w, r, project, segs[3:], params)
 		return
 	default:
 		writeError(w, r, model.NewError(model.CodeNotFound, "route not found"))
@@ -257,7 +286,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, segs []string)
 	}
 }
 
-func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project string, sub []string) {
+func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project string, sub []string, params url.Values) {
 	switch sub[0] {
 	case "info":
 		if len(sub) != 1 {
@@ -266,6 +295,14 @@ func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project
 		}
 		if r.Method != http.MethodGet {
 			writeMethodNotAllowed(w, r, "GET")
+			return
+		}
+		if err := requireQueryKeys(params); err != nil {
+			writeError(w, r, err)
+			return
+		}
+		if _, _, err := prepareBody(w, r, model.MaxJSONBytes); err != nil {
+			writeError(w, r, err)
 			return
 		}
 		s.withProject(w, r, project, func(p model.DataProvider) error {
@@ -280,7 +317,7 @@ func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project
 			return nil
 		})
 	case "elements":
-		s.dispatchElements(w, r, project, sub[1:])
+		s.dispatchElements(w, r, project, sub[1:], params)
 	case "plan":
 		if len(sub) != 1 {
 			writeError(w, r, model.NewError(model.CodeNotFound, "route not found"))
@@ -290,8 +327,11 @@ func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project
 			writeMethodNotAllowed(w, r, "GET")
 			return
 		}
-		params, err := parseStrictQuery(r.URL.RawQuery)
-		if err != nil {
+		if err := requireQueryKeys(params, "scope", "active"); err != nil {
+			writeError(w, r, err)
+			return
+		}
+		if _, _, err := prepareBody(w, r, model.MaxJSONBytes); err != nil {
 			writeError(w, r, err)
 			return
 		}
@@ -323,8 +363,11 @@ func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project
 			writeMethodNotAllowed(w, r, "GET")
 			return
 		}
-		params, err := parseStrictQuery(r.URL.RawQuery)
-		if err != nil {
+		if err := requireQueryKeys(params, "include_assigned", "type", "repo"); err != nil {
+			writeError(w, r, err)
+			return
+		}
+		if _, _, err := prepareBody(w, r, model.MaxJSONBytes); err != nil {
 			writeError(w, r, err)
 			return
 		}
@@ -360,6 +403,14 @@ func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project
 			writeMethodNotAllowed(w, r, "GET")
 			return
 		}
+		if err := requireQueryKeys(params); err != nil {
+			writeError(w, r, err)
+			return
+		}
+		if _, _, err := prepareBody(w, r, model.MaxJSONBytes); err != nil {
+			writeError(w, r, err)
+			return
+		}
 		s.withProject(w, r, project, func(p model.DataProvider) error {
 			report, err := p.Diagnose(r.Context())
 			if err != nil {
@@ -378,6 +429,14 @@ func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project
 			writeMethodNotAllowed(w, r, "GET")
 			return
 		}
+		if err := requireQueryKeys(params); err != nil {
+			writeError(w, r, err)
+			return
+		}
+		if _, _, err := prepareBody(w, r, model.MaxJSONBytes); err != nil {
+			writeError(w, r, err)
+			return
+		}
 		s.withProject(w, r, project, func(p model.DataProvider) error {
 			snap, err := p.Export(r.Context())
 			if err != nil {
@@ -394,6 +453,10 @@ func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project
 		}
 		if r.Method != http.MethodPost {
 			writeMethodNotAllowed(w, r, "POST")
+			return
+		}
+		if err := requireQueryKeys(params); err != nil {
+			writeError(w, r, err)
 			return
 		}
 		expected, body, err := prepareBody(w, r, model.MaxSnapshotBytes)
@@ -420,12 +483,15 @@ func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project
 	}
 }
 
-func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, project string, rest []string) {
+func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, project string, rest []string, params url.Values) {
 	if len(rest) == 0 {
 		switch r.Method {
 		case http.MethodGet:
-			params, err := parseStrictQuery(r.URL.RawQuery)
-			if err != nil {
+			if err := requireQueryKeys(params, "type", "status", "parent", "repo", "assignee", "label", "search", "blocked"); err != nil {
+				writeError(w, r, err)
+				return
+			}
+			if _, _, err := prepareBody(w, r, model.MaxJSONBytes); err != nil {
 				writeError(w, r, err)
 				return
 			}
@@ -463,6 +529,10 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 				return nil
 			})
 		case http.MethodPost:
+			if err := requireQueryKeys(params); err != nil {
+				writeError(w, r, err)
+				return
+			}
 			expected, body, err := prepareBody(w, r, model.MaxJSONBytes)
 			if err != nil {
 				writeError(w, r, err)
@@ -488,6 +558,10 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 		return
 	}
 
+	if err := requireQueryKeys(params); err != nil {
+		writeError(w, r, err)
+		return
+	}
 	id := rest[0]
 	if !model.ValidElementID(id) {
 		writeError(w, r, invalid("invalid element ID"))
@@ -496,6 +570,10 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 	if len(rest) == 1 {
 		switch r.Method {
 		case http.MethodGet:
+			if _, _, err := prepareBody(w, r, model.MaxJSONBytes); err != nil {
+				writeError(w, r, err)
+				return
+			}
 			s.withProject(w, r, project, func(p model.DataProvider) error {
 				el, rev, err := p.Get(r.Context(), id)
 				if err != nil {
@@ -715,6 +793,10 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 				writeMethodNotAllowed(w, r, "GET")
 				return
 			}
+			if _, _, err := prepareBody(w, r, model.MaxJSONBytes); err != nil {
+				writeError(w, r, err)
+				return
+			}
 			s.withProject(w, r, project, func(p model.DataProvider) error {
 				items, rev, err := p.ListResources(r.Context(), id)
 				if err != nil {
@@ -735,6 +817,10 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 		case http.MethodPut:
 			s.handlePutResource(w, r, project, id, name)
 		case http.MethodGet:
+			if _, _, err := prepareBody(w, r, model.MaxJSONBytes); err != nil {
+				writeError(w, r, err)
+				return
+			}
 			s.handleGetResource(w, r, project, id, name)
 		case http.MethodDelete:
 			expected, _, err := prepareBody(w, r, model.MaxJSONBytes)
@@ -835,15 +921,16 @@ func (s *Server) handlePutResource(w http.ResponseWriter, r *http.Request, proje
 		}
 		content = bytes.NewReader(body)
 	case in.Kind == model.ResourceKindLink || (in.Kind == "" && media == "application/json"):
-		if err := model.DecodeStrictJSONObject(body, &in, nil); err != nil {
+		var decoded model.ResourceInput
+		if err := model.DecodeStrictJSONObject(body, &decoded, nil); err != nil {
 			writeError(w, r, err)
 			return
 		}
-		if in.Name != name || (in.Kind != "" && in.Kind != model.ResourceKindLink) {
-			writeError(w, r, model.NewError(model.CodeInvalidResource, "resource input conflicts with request"))
+		if decoded.Name == "" || decoded.Name != name || decoded.Kind != model.ResourceKindLink {
+			writeError(w, r, model.NewError(model.CodeInvalidResource, "link resource JSON requires explicit matching name and kind \"link\""))
 			return
 		}
-		in.Kind = model.ResourceKindLink
+		in = decoded
 		if err := model.ValidateResourceDescription(in.Description); err != nil {
 			writeError(w, r, err)
 			return
@@ -942,7 +1029,28 @@ func parseStrictQuery(raw string) (url.Values, error) {
 	if err != nil {
 		return nil, invalid("malformed query string")
 	}
+	for k, vals := range values {
+		if len(vals) > 1 {
+			return nil, invalid("duplicate query parameter " + k)
+		}
+	}
 	return values, nil
+}
+
+func requireQueryKeys(params url.Values, allowed ...string) error {
+	if len(params) == 0 {
+		return nil
+	}
+	okSet := make(map[string]bool, len(allowed))
+	for _, k := range allowed {
+		okSet[k] = true
+	}
+	for k := range params {
+		if !okSet[k] {
+			return invalid("unexpected query parameter " + k)
+		}
+	}
+	return nil
 }
 
 func prepareBody(w http.ResponseWriter, r *http.Request, limit int64) (*model.Revision, []byte, error) {

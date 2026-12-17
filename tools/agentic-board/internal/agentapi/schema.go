@@ -5,6 +5,7 @@ package agentapi
 import (
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -982,6 +983,9 @@ func (b *dryRunBackend) Update(ctx context.Context, expected *model.Revision, fn
 			"actual":   uint64(b.state.Revision),
 		})
 	}
+	if b.state.Revision == ^model.Revision(0) {
+		return 0, model.NewError(model.CodeStorageError, "revision exhausted")
+	}
 	next := cloneBoardState(b.state)
 	if err := fn(&next, noopBlobStager{}); err != nil {
 		return 0, err
@@ -1032,24 +1036,73 @@ func buildDryRunBoardState(items []model.Element, rev model.Revision) model.Boar
 	}
 }
 
+func buildDryRunStateFromSnapshot(snap model.Snapshot) model.BoardState {
+	counters := make(map[string]uint64, len(snap.Counters))
+	for k, v := range snap.Counters {
+		counters[k] = v
+	}
+	cloned := make([]model.Element, len(snap.Elements))
+	for i, el := range snap.Elements {
+		cloned[i] = cloneElementDeep(el)
+	}
+	return model.BoardState{
+		Project:       snap.Project,
+		SchemaVersion: snap.SchemaVersion,
+		Revision:      snap.Revision,
+		Counters:      counters,
+		Elements:      cloned,
+	}
+}
+
 func (e *Engine) dryRunEngine(ctx context.Context) (*domain.Engine, model.Revision, error) {
+	if e.provider == nil {
+		return nil, 0, model.NewError(model.CodeUnavailable, "board provider is unavailable")
+	}
 	if e.curDryEngine != nil {
 		return e.curDryEngine, e.curDryBaseRev, nil
 	}
-	items, rev, err := e.loadElements()
-	if err != nil {
-		return nil, 0, err
+	const maxAttempts = 3
+	for range maxAttempts {
+		info, err := e.provider.Info(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+		if e.curExpected != nil && info.Revision != *e.curExpected {
+			return nil, 0, model.NewError(model.CodeRevisionConflict, "board revision changed").WithDetails(map[string]any{
+				"expected": uint64(*e.curExpected),
+				"actual":   uint64(info.Revision),
+			})
+		}
+		if info.Revision == ^model.Revision(0) {
+			return nil, 0, model.NewError(model.CodeStorageError, "revision exhausted")
+		}
+		snap, expErr := e.provider.Export(ctx)
+		if expErr == nil {
+			if snap.Revision != info.Revision {
+				continue
+			}
+			be := &dryRunBackend{state: buildDryRunStateFromSnapshot(snap)}
+			e.curDryEngine = domain.NewEngine(be, nil)
+			e.curDryBaseRev = info.Revision
+			return e.curDryEngine, info.Revision, nil
+		}
+		if !errors.Is(expErr, model.ErrPayloadTooLarge) && !errors.Is(expErr, model.ErrStorageError) {
+			return nil, 0, expErr
+		}
+		// Degraded or >20 MiB blob board: fall back to List matching Info revision.
+		items, listRev, listErr := e.provider.List(ctx, model.ListFilter{})
+		if listErr != nil {
+			return nil, 0, listErr
+		}
+		if listRev != info.Revision {
+			continue
+		}
+		be := &dryRunBackend{state: buildDryRunBoardState(items, info.Revision)}
+		e.curDryEngine = domain.NewEngine(be, nil)
+		e.curDryBaseRev = info.Revision
+		return e.curDryEngine, info.Revision, nil
 	}
-	if e.curExpected != nil && rev != *e.curExpected {
-		return nil, 0, model.NewError(model.CodeRevisionConflict, "board revision changed").WithDetails(map[string]any{
-			"expected": uint64(*e.curExpected),
-			"actual":   uint64(rev),
-		})
-	}
-	be := &dryRunBackend{state: buildDryRunBoardState(items, rev)}
-	e.curDryEngine = domain.NewEngine(be, nil)
-	e.curDryBaseRev = rev
-	return e.curDryEngine, rev, nil
+	return nil, 0, model.NewError(model.CodeUnavailable, "board revision changed while preparing dry-run; retry")
 }
 
 // --- Mutation handlers (all record typed errors & new revision on e.curMut*) ---

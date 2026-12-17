@@ -26,6 +26,59 @@ const (
 	MaxGrepTotalBlobBytes int64 = 4 << 20
 )
 
+// validateGlobSyntax validates the entire glob pattern eagerly (Go's filepath.Match
+// evaluates lazily and stops before trailing malformed character classes like "?*[").
+func validateGlobSyntax(glob string) error {
+	if !utf8.ValidString(glob) {
+		return filepath.ErrBadPattern
+	}
+	for i := 0; i < len(glob); {
+		switch glob[i] {
+		case '\\':
+			i++
+			if i >= len(glob) {
+				return filepath.ErrBadPattern
+			}
+			_, sz := utf8.DecodeRuneInString(glob[i:])
+			i += sz
+		case '[':
+			start := i
+			i++
+			if i < len(glob) && glob[i] == '^' {
+				i++
+			}
+			closed := false
+			for j := 0; i < len(glob); j++ {
+				if glob[i] == ']' && j > 0 {
+					i++
+					closed = true
+					break
+				}
+				if glob[i] == '\\' {
+					i++
+					if i >= len(glob) {
+						return filepath.ErrBadPattern
+					}
+				}
+				_, sz := utf8.DecodeRuneInString(glob[i:])
+				i += sz
+			}
+			if !closed {
+				return filepath.ErrBadPattern
+			}
+			// Verify Go's exact range/syntax rules on the isolated character class.
+			if _, err := filepath.Match(glob[start:i], "x"); err != nil {
+				return err
+			}
+		default:
+			_, sz := utf8.DecodeRuneInString(glob[i:])
+			i += sz
+		}
+	}
+	_, err := filepath.Match(glob, "")
+	return err
+}
+
 // ValidateSearchInput validates grep inputs BEFORE board discovery/open so
 // malformed invocations fail with exit 2 and zero provider calls.
 func ValidateSearchInput(pattern string, opts agentquery.SearchOptions) (*regexp.Regexp, error) {
@@ -39,7 +92,7 @@ func ValidateSearchInput(pattern string, opts agentquery.SearchOptions) (*regexp
 		return nil, model.NewError(model.CodeInvalidRequest, "context lines must be >= 0")
 	}
 	if opts.FileGlob != "" {
-		if _, err := filepath.Match(opts.FileGlob, ""); err != nil {
+		if err := validateGlobSyntax(opts.FileGlob); err != nil {
 			return nil, model.NewError(model.CodeInvalidRequest, fmt.Sprintf("invalid --file glob %q: %v", opts.FileGlob, err))
 		}
 	}

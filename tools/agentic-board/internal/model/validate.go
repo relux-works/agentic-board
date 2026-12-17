@@ -262,6 +262,16 @@ func ValidateBoardStateStructure(s *BoardState) error {
 		if strings.TrimSpace(el.Title) == "" || !ValidStatus(el.Status) || !ValidPriority(el.Priority) {
 			return NewError(CodeStorageError, "invalid element metadata in board manifest")
 		}
+		if el.ParentID != "" {
+			if _, _, ok := ParseCanonicalElementID(el.ParentID); !ok {
+				return NewError(CodeStorageError, "non-canonical parent_id in board manifest")
+			}
+		}
+		for _, dep := range el.BlockedBy {
+			if _, _, ok := ParseCanonicalElementID(dep); !ok {
+				return NewError(CodeStorageError, "non-canonical blocked_by ID in board manifest")
+			}
+		}
 		for _, pair := range [][2]string{
 			{"title", el.Title}, {"repo", el.Repo}, {"assignee", el.Assignee},
 			{"branch", el.Branch}, {"commit_sha", el.CommitSHA},

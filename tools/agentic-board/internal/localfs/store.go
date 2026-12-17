@@ -146,7 +146,7 @@ func openAnchoredRoot(ctx context.Context, root *os.Root, abs string, parentRoot
 			if err != nil {
 				return err
 			}
-			return b.recoverOnOpen(&s)
+			return b.recoverOnOpen(ctx, &s)
 		}
 		if !errors.Is(statErr, fs.ErrNotExist) {
 			return model.WrapError(model.CodeStorageError, "stat board.json", statErr)
@@ -219,13 +219,19 @@ func openAnchoredRoot(ctx context.Context, root *os.Root, abs string, parentRoot
 // verifying full-digest sibling completeness. If a referenced blob is missing
 // or corrupt externally, recovery skips GC and allows Open to succeed into a
 // readable degraded state so Diagnose and repair operations remain available.
-func (b *backend) recoverOnOpen(s *model.BoardState) error {
+func (b *backend) recoverOnOpen(ctx context.Context, s *model.BoardState) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	hasCandidates, err := b.hasOrphanCandidates(s)
 	if err != nil {
 		return model.WrapError(model.CodeStorageError, "inspect orphan candidates", err)
 	}
 	if !hasCandidates {
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	// Mandatory pre-GC durability barrier: ensure both blobs/ and root dir are
 	// durably synced before retiring any previous-generation blob.
@@ -244,18 +250,32 @@ func (b *backend) recoverOnOpen(s *model.BoardState) error {
 			return model.WrapError(model.CodeStorageError, "recovery blobs dir sync failed", err)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := b.emit("recovery_root_dir_sync"); err != nil {
 		return model.WrapError(model.CodeStorageError, "recovery root dir sync failed", err)
 	}
 	if err := b.syncDir("recovery_root", b.root); err != nil {
 		return model.WrapError(model.CodeStorageError, "recovery root dir sync failed", err)
 	}
-	refs, entries, err := b.verifyCompleteness(s)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	refs, entries, err := b.verifyCompleteness(ctx, s)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		// Readable degraded state: preserve all candidate blobs and let Open succeed.
 		return nil
 	}
-	_ = b.retireOrphans(refs, entries)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := b.retireOrphans(ctx, refs, entries); err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	return nil
 }
 
@@ -521,7 +541,9 @@ func (b *backend) Update(ctx context.Context, expected *model.Revision, fn func(
 		}
 
 		// Step 4: Fail-closed full-digest & structural completeness gate before GC.
-		verifiedRefs, blobEntries, err := b.verifyCompleteness(&s)
+		// Use background context so post-publication outcome semantics are never
+		// disrupted by caller cancellation after manifest rename succeeded.
+		verifiedRefs, blobEntries, err := b.verifyCompleteness(context.Background(), &s)
 		if err != nil {
 			return model.ErrorWithDetails(model.CodeStorageError, "post-commit sibling verification failed", map[string]any{
 				"committed":           true,
@@ -532,7 +554,7 @@ func (b *backend) Update(ctx context.Context, expected *model.Revision, fn func(
 
 		// Step 5: Post-durability retirement. Commit at s.Revision is durable even
 		// if non-critical orphan removal fails (deferred to next sweep).
-		_ = b.retireOrphans(verifiedRefs, blobEntries)
+		_ = b.retireOrphans(context.Background(), verifiedRefs, blobEntries)
 		committedRev = s.Revision
 		return nil
 	})

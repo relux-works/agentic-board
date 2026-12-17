@@ -318,9 +318,10 @@ func (g *graph) plan(opts model.PlanOptions) (model.Plan, error) {
 		}
 	}
 	degree := map[string]int{}
+	eligibleTotal := 0
 	for _, id := range g.ids {
 		el := g.nodes[id]
-		if !scope[id] || unschedulable[id] || (opts.Active && model.IsTerminal(el.Status)) {
+		if !scope[id] || (opts.Active && model.IsTerminal(el.Status)) {
 			continue
 		}
 		// Pure container nodes (epic/story with children and no explicit dependency edges)
@@ -328,6 +329,10 @@ func (g *graph) plan(opts model.PlanOptions) (model.Plan, error) {
 		// constraints are never silently dropped.
 		if (el.Type == model.TypeEpic || el.Type == model.TypeStory) && len(g.children[id]) > 0 &&
 			len(g.blockers[id]) == 0 && len(g.dependents[id]) == 0 {
+			continue
+		}
+		eligibleTotal++
+		if unschedulable[id] {
 			continue
 		}
 		degree[id] = 0
@@ -346,7 +351,7 @@ func (g *graph) plan(opts model.PlanOptions) (model.Plan, error) {
 			wave = append(wave, id)
 		}
 	}
-	p.TotalElements = len(degree)
+	p.TotalElements = eligibleTotal
 	var order []string
 	for len(wave) > 0 {
 		slices.Sort(wave)
@@ -401,6 +406,9 @@ func (g *graph) plan(opts model.PlanOptions) (model.Plan, error) {
 }
 
 func (e *Engine) Plan(ctx context.Context, opts model.PlanOptions) (model.Plan, model.Revision, error) {
+	if opts.ScopeID != "" && !model.ValidElementID(opts.ScopeID) {
+		return model.Plan{}, 0, invalid("invalid scope element ID")
+	}
 	var (
 		p   model.Plan
 		rev model.Revision

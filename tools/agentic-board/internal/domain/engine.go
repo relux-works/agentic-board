@@ -13,9 +13,10 @@ import (
 )
 
 // BlobReader provides read-only access to immutable content-addressed blobs
-// during a locked snapshot view.
+// during a locked snapshot view. Passing expectedSize >= 0 enforces exact size
+// verification alongside SHA-256 on the opened descriptor.
 type BlobReader interface {
-	ReadBlob(ctx context.Context, sha256 string) (io.ReadCloser, error)
+	ReadBlob(ctx context.Context, sha256 string, expectedSize int64) (io.ReadCloser, error)
 }
 
 // BlobStager records new immutable blobs to be published and dir-synced

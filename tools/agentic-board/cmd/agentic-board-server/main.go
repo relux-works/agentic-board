@@ -22,12 +22,6 @@ import (
 
 var commit = "dev"
 
-type sharedProvider struct {
-	model.DataProvider
-}
-
-func (sharedProvider) Close() error { return nil }
-
 type serverConfig struct {
 	dataDir     string
 	listen      string
@@ -134,11 +128,46 @@ func parseArgs(args []string, lookupEnv func(string) (string, bool), errOut io.W
 	return cfg, -1
 }
 
+type cachedStore struct {
+	store   *localfs.Store
+	dirInfo fs.FileInfo
+	mu      sync.Mutex
+	refs    int // 1 while held by storePool + 1 per active leasedProvider
+}
+
+func (c *cachedStore) acquire() {
+	c.mu.Lock()
+	c.refs++
+	c.mu.Unlock()
+}
+
+func (c *cachedStore) release() {
+	c.mu.Lock()
+	c.refs--
+	closeNow := c.refs == 0
+	c.mu.Unlock()
+	if closeNow {
+		_ = c.store.Close()
+	}
+}
+
+type leasedProvider struct {
+	model.DataProvider
+	entry *cachedStore
+	once  sync.Once
+}
+
+func (l *leasedProvider) Close() error {
+	l.once.Do(func() { l.entry.release() })
+	return nil
+}
+
 type storePool struct {
-	absData  string
-	dataRoot *os.Root
-	mu       sync.Mutex
-	stores   map[string]*localfs.Store
+	absData       string
+	dataRoot      *os.Root
+	mu            sync.Mutex
+	stores        map[string]*cachedStore
+	afterInitHook func(projectID string) // optional test seam for deterministic interleaving
 }
 
 func newStorePool(absData string) (*storePool, error) {
@@ -156,19 +185,25 @@ func newStorePool(absData string) (*storePool, error) {
 	return &storePool{
 		absData:  canonical,
 		dataRoot: root,
-		stores:   make(map[string]*localfs.Store),
+		stores:   make(map[string]*cachedStore),
 	}, nil
 }
 
 func (p *storePool) close() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, s := range p.stores {
-		_ = s.Close()
+	entries := make([]*cachedStore, 0, len(p.stores))
+	for _, e := range p.stores {
+		entries = append(entries, e)
 	}
 	clear(p.stores)
-	if p.dataRoot != nil {
-		_ = p.dataRoot.Close()
+	root := p.dataRoot
+	p.dataRoot = nil
+	p.mu.Unlock()
+	for _, e := range entries {
+		e.release()
+	}
+	if root != nil {
+		_ = root.Close()
 	}
 }
 
@@ -193,15 +228,28 @@ func (p *storePool) openProject(ctx context.Context, projectID string, create bo
 	if !model.ValidProjectID(projectID) {
 		return nil, model.NewError(model.CodeInvalidRequest, "invalid project id")
 	}
+	var displaced *cachedStore
 	p.mu.Lock()
 	if existing, ok := p.stores[projectID]; ok {
-		p.mu.Unlock()
-		if create {
-			return nil, model.NewError(model.CodeAlreadyExists, "project already exists")
+		curInfo, statErr := p.dataRoot.Lstat(projectID)
+		if statErr == nil && curInfo.IsDir() && os.SameFile(existing.dirInfo, curInfo) {
+			if create {
+				p.mu.Unlock()
+				return nil, model.NewError(model.CodeAlreadyExists, "project already exists")
+			}
+			existing.acquire()
+			p.mu.Unlock()
+			return &leasedProvider{DataProvider: existing.store, entry: existing}, nil
 		}
-		return sharedProvider{existing}, nil
+		// Directory was removed, replaced with a new inode, or turned into a non-directory:
+		// evict the stale handle safely (in-flight callers keep their lease until Close).
+		delete(p.stores, projectID)
+		displaced = existing
 	}
 	p.mu.Unlock()
+	if displaced != nil {
+		displaced.release()
+	}
 
 	if err := p.checkProjectDirSafe(projectID, create); err != nil {
 		return nil, err
@@ -218,18 +266,35 @@ func (p *storePool) openProject(ctx context.Context, projectID string, create bo
 	if err != nil {
 		return nil, err
 	}
+	dirInfo, statErr := p.dataRoot.Lstat(projectID)
+	if statErr != nil || !dirInfo.IsDir() {
+		_ = s.Close()
+		return nil, model.NewError(model.CodeStorageError, "project directory changed during open")
+	}
+	if create && p.afterInitHook != nil {
+		p.afterInitHook(projectID)
+	}
 
+	var replaced *cachedStore
 	p.mu.Lock()
 	if existing, ok := p.stores[projectID]; ok {
-		p.mu.Unlock()
-		_ = s.Close()
-		// If create succeeded at InitInRoot and a concurrent reader populated the
-		// cache before this lock, preserve the successful creation result.
-		return sharedProvider{existing}, nil
+		if os.SameFile(existing.dirInfo, dirInfo) {
+			existing.acquire()
+			p.mu.Unlock()
+			_ = s.Close()
+			// If create succeeded at InitInRoot and a concurrent reader populated the
+			// cache before this lock, preserve the successful creation result.
+			return &leasedProvider{DataProvider: existing.store, entry: existing}, nil
+		}
+		replaced = existing
 	}
-	p.stores[projectID] = s
+	entry := &cachedStore{store: s, dirInfo: dirInfo, refs: 2} // 1 for pool + 1 for caller lease
+	p.stores[projectID] = entry
 	p.mu.Unlock()
-	return sharedProvider{s}, nil
+	if replaced != nil {
+		replaced.release()
+	}
+	return &leasedProvider{DataProvider: entry.store, entry: entry}, nil
 }
 
 func (p *storePool) listProjects() ([]string, error) {

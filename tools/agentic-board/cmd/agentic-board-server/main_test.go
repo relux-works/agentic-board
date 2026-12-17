@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/relux-works/agentic-board/internal/localfs"
@@ -169,30 +168,82 @@ func TestStorePoolContainmentSymlinkAndManifestIdentity(t *testing.T) {
 		t.Fatalf("cached store did not detect manifest project swap: %v", err)
 	}
 
-	// Concurrent create + readers on the same project MUST preserve creation success (no spurious already_exists).
-	var wg sync.WaitGroup
-	start := make(chan struct{})
-	createErr := make(chan error, 1)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		<-start
-		_, err := pool.openProject(ctx, "raceproj", true)
-		createErr <- err
-	}()
-	for range 6 {
-		wg.Add(1)
+	// Displaced project directory on disk: warm alpha -> rename aside & replace -> next openProject serves NEW board
+	// while in-flight lease held from BEFORE displacement continues safely until Close!
+	inFlight, err := pool.openProject(ctx, "alpha", false)
+	if err != nil {
+		t.Fatalf("open alpha before displace: %v", err)
+	}
+	// Restore valid alpha project manifest before displacement test.
+	rawValid := strings.Replace(swapped, `"project":"swapped"`, `"project":"alpha"`, 1)
+	if err := os.WriteFile(manifestPath, []byte(rawValid), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inFlight.Info(ctx); err != nil {
+		t.Fatalf("inFlight initial Info: %v", err)
+	}
+	aside := filepath.Join(t.TempDir(), "alpha-aside")
+	if err := os.Rename(filepath.Join(dataDir, "alpha"), aside); err != nil {
+		t.Fatal(err)
+	}
+	// Install brand-new replacement project directory with a distinct task!
+	repStore, err := localfs.Init(filepath.Join(dataDir, "alpha"), "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := repStore.Create(ctx, model.CreateInput{Type: model.TypeTask, Title: "ReplacementBoard"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = repStore.Close()
+	// New request MUST detect inode displacement and serve the replacement board (TotalElements == 1)!
+	fresh, err := pool.openProject(ctx, "alpha", false)
+	if err != nil {
+		t.Fatalf("open displaced alpha: %v", err)
+	}
+	freshInfo, err := fresh.Info(ctx)
+	if err != nil || freshInfo.TotalElements != 1 {
+		t.Fatalf("displaced alpha served stale board: info=%+v err=%v", freshInfo, err)
+	}
+	_ = fresh.Close()
+	// In-flight lease from BEFORE displacement MUST still safely read its own open handle until Close (no use-after-close)!
+	oldInfo, err := inFlight.Info(ctx)
+	if err != nil || oldInfo.TotalElements != 0 {
+		t.Fatalf("in-flight displaced lease broke before Close: info=%+v err=%v", oldInfo, err)
+	}
+	_ = inFlight.Close()
+
+	// Deterministic concurrent create + reader cache-insertion interleaving:
+	// pause creator right after InitInRoot, let a reader populate pool.stores["raceproj"],
+	// then resume creator and assert BOTH reader AND creator succeed with valid Info!
+	readerDone := make(chan error, 1)
+	pool.afterInitHook = func(pid string) {
+		if pid != "raceproj" {
+			return
+		}
 		go func() {
-			defer wg.Done()
-			<-start
-			_, _ = pool.openProject(ctx, "raceproj", false)
+			rp, rerr := pool.openProject(ctx, "raceproj", false)
+			if rerr != nil {
+				readerDone <- rerr
+				return
+			}
+			_, rerr = rp.Info(ctx)
+			_ = rp.Close()
+			readerDone <- rerr
 		}()
+		// Wait until reader populates cache before creator reacquires pool.mu!
+		if rerr := <-readerDone; rerr != nil {
+			t.Errorf("concurrent reader failed: %v", rerr)
+		}
 	}
-	close(start)
-	wg.Wait()
-	if err := <-createErr; err != nil {
-		t.Fatalf("concurrent create raced with readers and failed: %v", err)
+	cp, err := pool.openProject(ctx, "raceproj", true)
+	pool.afterInitHook = nil
+	if err != nil {
+		t.Fatalf("concurrent create raced with cache-populating reader and failed: %v", err)
 	}
+	if info, ierr := cp.Info(ctx); ierr != nil || info.Project != "raceproj" {
+		t.Fatalf("created raceproj Info failed: info=%+v err=%v", info, ierr)
+	}
+	_ = cp.Close()
 }
 
 // --- Targeted Mutation Gate Tests ---
@@ -201,6 +252,13 @@ func TestMutKill_ServerCLI_EmptyFlagRefusal(t *testing.T) {
 	var errOut bytes.Buffer
 	if _, code := parseArgs([]string{"--data-dir", "/tmp/d", "--unix-socket", "/tmp/s.sock", "--listen="}, mapEnv(map[string]string{"AGENTIC_BOARD_LISTEN": "127.0.0.1:9000"}), &errOut); code != 2 {
 		t.Fatalf("MUTATION_KILL:servercli-empty-flag expected exit 2 on explicit --listen=, got %d", code)
+	}
+}
+
+func TestMutKill_ServerCLI_PositionalRefusal(t *testing.T) {
+	var errOut bytes.Buffer
+	if _, code := parseArgs([]string{"--data-dir", "/tmp/d", "unexpected-arg"}, mapEnv(nil), &errOut); code != 2 {
+		t.Fatalf("MUTATION_KILL:servercli-positional-refusal expected exit 2 on positional arg, got %d", code)
 	}
 }
 

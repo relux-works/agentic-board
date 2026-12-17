@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -242,6 +243,56 @@ func TestSummaryRevisionChurnAndDryRunValidationRegressions(t *testing.T) {
 	if infoAfter.Revision != infoBefore.Revision {
 		t.Fatalf("dry-run/refused calls mutated board: rev %d -> %d", infoBefore.Revision, infoAfter.Revision)
 	}
+
+	// 4. Dry-run MUST use authoritative high-water counters (not fabricated max(existing)) after deletion AND enforce counter/revision exhaustion!
+	delStore, err := localfs.Init(filepath.Join(t.TempDir(), ".agentic-board"), "cnt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer delStore.Close()
+	first, _, err := delStore.Create(ctx, model.CreateInput{Type: model.TypeTask, Title: "Temp"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := delStore.Delete(ctx, first.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	delEng := agentapi.New(delStore)
+	// Because TASK-001 was deleted, high-water counter is 1 -> next create allocates TASK-002 (NOT TASK-001)!
+	if _, err := delEng.Mutate(ctx, `create(type=task, title="Next"); update(TASK-001, priority=high)`, agentapi.MutateOptions{DryRun: true}); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("dry-run fabricated TASK-001 after deletion: got %v, want ErrNotFound", err)
+	}
+	if _, err := delEng.Mutate(ctx, `create(type=task, title="Next"); update(TASK-002, priority=high)`, agentapi.MutateOptions{DryRun: true}); err != nil {
+		t.Fatalf("dry-run authoritative TASK-002 allocation failed: %v", err)
+	}
+	// Counter exhaustion (99999999) MUST fail in dry-run just like real Create!
+	maxSnap := model.Snapshot{
+		Project: "cnt", SchemaVersion: model.SchemaVersion,
+		Counters: map[string]uint64{model.TypeTask: 99999999},
+		Elements: []model.Element{},
+		Blobs:    map[string][]byte{},
+	}
+	if _, err := delStore.Import(ctx, maxSnap, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := delEng.Mutate(ctx, `create(type=task, title="Overflow")`, agentapi.MutateOptions{DryRun: true}); !errors.Is(err, model.ErrInvalidRequest) {
+		t.Fatalf("dry-run missed counter exhaustion: got %v, want ErrInvalidRequest", err)
+	}
+	// Revision exhaustion (^Revision(0)) MUST fail in dry-run with ErrStorageError!
+	maxRevProv := &maxRevProvider{DataProvider: delStore}
+	if _, err := agentapi.New(maxRevProv).Mutate(ctx, `create(type=epic, title="MaxRev")`, agentapi.MutateOptions{DryRun: true}); !errors.Is(err, model.ErrStorageError) {
+		t.Fatalf("dry-run missed revision exhaustion: got %v, want ErrStorageError", err)
+	}
+}
+
+type maxRevProvider struct {
+	model.DataProvider
+}
+
+func (p *maxRevProvider) Info(ctx context.Context) (model.BoardInfo, error) {
+	info, err := p.DataProvider.Info(ctx)
+	info.Revision = ^model.Revision(0)
+	return info, err
 }
 
 func TestMutationBatchCASFailStopDryRunConfirmAndAllowedValues(t *testing.T) {
@@ -343,13 +394,15 @@ func TestMutationBatchCASFailStopDryRunConfirmAndAllowedValues(t *testing.T) {
 }
 
 type countingReader struct {
-	r     io.Reader
-	total *atomic.Int64
-	closed atomic.Bool
+	r         io.Reader
+	total     *atomic.Int64
+	bytesRead atomic.Int64
+	closed    atomic.Bool
 }
 
 func (c *countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
+	c.bytesRead.Add(int64(n))
 	c.total.Add(int64(n))
 	return n, err
 }
@@ -368,6 +421,7 @@ type grepFixtureProvider struct {
 	readCalls     atomic.Int64
 	bytesConsumed atomic.Int64
 	readers       []*countingReader
+	readersByName map[string]*countingReader
 	readFn        func(id, name string) (model.Resource, io.ReadCloser, model.Revision, error)
 }
 
@@ -381,6 +435,10 @@ func (p *grepFixtureProvider) ReadResource(_ context.Context, id, name string) (
 	if rc != nil {
 		cr := &countingReader{r: rc, total: &p.bytesConsumed}
 		p.readers = append(p.readers, cr)
+		if p.readersByName == nil {
+			p.readersByName = map[string]*countingReader{}
+		}
+		p.readersByName[name] = cr
 		return res, cr, rev, err
 	}
 	return res, nil, rev, err
@@ -403,6 +461,8 @@ func TestGrepCapsSnapshotConsistencyBinarySkipAndSanitization(t *testing.T) {
 		{strings.Repeat("a", agentapi.MaxGrepPatternBytes+1), agentquery.SearchOptions{}},
 		{"[unclosed", agentquery.SearchOptions{}},
 		{"ok", agentquery.SearchOptions{FileGlob: "["}},
+		{"ok", agentquery.SearchOptions{FileGlob: "?*0[\xd70"}},
+		{"ok", agentquery.SearchOptions{FileGlob: "?*[unclosed"}},
 		{"ok", agentquery.SearchOptions{ContextLines: -1}},
 	} {
 		if _, err := agentapi.ValidateSearchInput(tc.pat, tc.opts); !errors.Is(err, model.ErrInvalidRequest) {
@@ -502,6 +562,19 @@ func TestGrepCapsSnapshotConsistencyBinarySkipAndSanitization(t *testing.T) {
 			t.Fatalf("reader %d was not closed after grep", i)
 		}
 	}
+	// Verify ZERO bytes were consumed from revision-mismatched, digest-mismatched, and oversized-replaced readers!
+	for _, zeroName := range []string{"revonly.txt", "digestonly.txt", "overswap.txt"} {
+		cr := fp.readersByName[zeroName]
+		if cr == nil {
+			t.Fatalf("expected ReadResource to be invoked for %s", zeroName)
+		}
+		if got := cr.bytesRead.Load(); got != 0 {
+			t.Fatalf("disallowed replacement %s consumed %d bytes before skip, want 0", zeroName, got)
+		}
+		if !cr.closed.Load() {
+			t.Fatalf("disallowed replacement %s reader was not closed", zeroName)
+		}
+	}
 
 	// 3. Hard 4 MiB aggregate budget test with instrumented reader (including binary byte charging):
 	// 16 x 256 KiB = exactly 4 MiB (15 binary + 1 text = 4 MiB), then 1 more 2-byte text file MUST NOT be read!
@@ -565,17 +638,36 @@ func FuzzAgentQueryDSL(f *testing.F) {
 		f.Fatalf("unexpected mutationMetadata: err=%v count=%d", err, len(sch.MutationMetadata))
 	}
 	f.Fuzz(func(t *testing.T, q, m, pat, glob string) {
-		if ast, err := eng.ValidateQuery(q); err == nil {
-			for _, st := range ast.Statements {
+		astQ, errQ := eng.ValidateQuery(q)
+		_, errQ2 := eng.ValidateQuery(q)
+		if (errQ == nil) != (errQ2 == nil) {
+			t.Fatalf("ValidateQuery non-deterministic for %q", q)
+		}
+		if errQ == nil {
+			for _, st := range astQ.Statements {
 				if _, isMut := sch.MutationMetadata[st.Operation]; isMut {
 					t.Fatalf("ValidateQuery admitted mutation %q from %q", st.Operation, q)
 				}
+				seen := map[string]bool{}
+				for _, a := range st.Args {
+					if a.Key != "" {
+						if seen[a.Key] {
+							t.Fatalf("ValidateQuery admitted duplicate key %q from %q", a.Key, q)
+						}
+						seen[a.Key] = true
+					}
+				}
 			}
-		} else if !errors.Is(err, model.ErrInvalidRequest) {
-			t.Fatalf("ValidateQuery returned non-ErrInvalidRequest: %v", err)
+		} else if !errors.Is(errQ, model.ErrInvalidRequest) {
+			t.Fatalf("ValidateQuery returned non-ErrInvalidRequest: %v", errQ)
 		}
-		if ast, err := eng.ValidateMutation(m, agentapi.MutateOptions{}); err == nil {
-			for _, st := range ast.Statements {
+		astM, errM := eng.ValidateMutation(m, agentapi.MutateOptions{})
+		_, errM2 := eng.ValidateMutation(m, agentapi.MutateOptions{})
+		if (errM == nil) != (errM2 == nil) {
+			t.Fatalf("ValidateMutation non-deterministic for %q", m)
+		}
+		if errM == nil {
+			for _, st := range astM.Statements {
 				meta, isMut := sch.MutationMetadata[st.Operation]
 				if !isMut {
 					t.Fatalf("ValidateMutation admitted non-mutation %q from %q", st.Operation, m)
@@ -583,12 +675,37 @@ func FuzzAgentQueryDSL(f *testing.F) {
 				if meta.Destructive {
 					t.Fatalf("ValidateMutation admitted unconfirmed destructive %q from %q", st.Operation, m)
 				}
+				seen := map[string]bool{}
+				for _, a := range st.Args {
+					if a.Key == "dry_run" {
+						t.Fatalf("ValidateMutation admitted inline dry_run from %q", m)
+					}
+					if a.Key != "" {
+						if seen[a.Key] {
+							t.Fatalf("ValidateMutation admitted duplicate key %q from %q", a.Key, m)
+						}
+						seen[a.Key] = true
+					}
+				}
 			}
-		} else if !errors.Is(err, model.ErrInvalidRequest) {
-			t.Fatalf("ValidateMutation returned non-ErrInvalidRequest: %v", err)
+		} else if !errors.Is(errM, model.ErrInvalidRequest) {
+			t.Fatalf("ValidateMutation returned non-ErrInvalidRequest: %v", errM)
 		}
-		if _, err := agentapi.ValidateSearchInput(pat, agentquery.SearchOptions{FileGlob: glob}); err != nil && !errors.Is(err, model.ErrInvalidRequest) {
-			t.Fatalf("ValidateSearchInput returned non-ErrInvalidRequest: %v", err)
+		re, errS := agentapi.ValidateSearchInput(pat, agentquery.SearchOptions{FileGlob: glob})
+		if errS == nil {
+			if pat == "" || len(pat) > agentapi.MaxGrepPatternBytes || re == nil {
+				t.Fatalf("ValidateSearchInput admitted invalid pattern %q", pat)
+			}
+			if _, rerr := regexp.Compile(pat); rerr != nil {
+				t.Fatalf("ValidateSearchInput admitted uncompilable regex %q: %v", pat, rerr)
+			}
+			if glob != "" {
+				if _, gerr := filepath.Match(glob, "x"); gerr != nil {
+					t.Fatalf("ValidateSearchInput admitted invalid glob %q: %v", glob, gerr)
+				}
+			}
+		} else if !errors.Is(errS, model.ErrInvalidRequest) {
+			t.Fatalf("ValidateSearchInput returned non-ErrInvalidRequest: %v", errS)
 		}
 	})
 }
@@ -633,16 +750,22 @@ func TestMutKill_AgentAPI_DupKeyRefusal(t *testing.T) {
 func TestMutKill_AgentAPI_BatchCASAdvancement(t *testing.T) {
 	ctx := context.Background()
 	store := seedDeterministicBoard(t)
-	info, _ := store.Info(ctx)
+	info, err := store.Info(ctx)
+	if err != nil {
+		t.Fatalf("setup Info failed: %v", err)
+	}
 	rev := info.Revision
 	if _, err := agentapi.New(store).Mutate(ctx, `create(type=task, title="A"); create(type=task, title="B")`, agentapi.MutateOptions{Expected: &rev}); err != nil {
-		t.Fatalf("MUTATION_KILL:agentapi-batch-cas-advance batched --if-match failed: %v", err)
+		if errors.Is(err, model.ErrRevisionConflict) {
+			t.Fatalf("MUTATION_KILL:agentapi-batch-cas-advance batched --if-match hit revision_conflict without advancing CAS: %v", err)
+		}
+		t.Fatalf("unexpected non-CAS mutation error: %v", err)
 	}
 }
 
 func TestMutKill_AgentAPI_GrepFileSizeCap(t *testing.T) {
 	const limit int64 = 256 << 10
-	over := append(bytes.Repeat([]byte("a"), int(limit)), []byte("HIT")...)
+	over := append([]byte("HIT\n"), bytes.Repeat([]byte("a"), int(limit)+1-4)...)
 	fp := &grepFixtureProvider{
 		listRev: 1,
 		elements: []model.Element{{
@@ -655,8 +778,11 @@ func TestMutKill_AgentAPI_GrepFileSizeCap(t *testing.T) {
 		},
 	}
 	out, err := agentapi.New(fp).Grep(context.Background(), "HIT", agentquery.SearchOptions{}, agentquery.HumanReadable)
-	if err != nil || strings.Contains(string(out), "big.txt") {
-		t.Fatalf("MUTATION_KILL:agentapi-grep-file-cap >256KiB file was not skipped: err=%v out=%s", err, out)
+	if err != nil {
+		t.Fatalf("unexpected grep error: %v", err)
+	}
+	if strings.Contains(string(out), "big.txt") {
+		t.Fatalf("MUTATION_KILL:agentapi-grep-file-cap >256KiB file was not skipped: out=%s", out)
 	}
 }
 
@@ -680,8 +806,11 @@ func TestMutKill_AgentAPI_GrepAggregateCap(t *testing.T) {
 		},
 	}
 	out, err := agentapi.New(fp).Grep(context.Background(), "HIT", agentquery.SearchOptions{}, agentquery.HumanReadable)
-	if err != nil || fp.bytesConsumed.Load() > totalCap || strings.Contains(string(out), "q.txt") {
-		t.Fatalf("MUTATION_KILL:agentapi-grep-total-cap 4MiB cap breached: bytes=%d err=%v", fp.bytesConsumed.Load(), err)
+	if err != nil {
+		t.Fatalf("unexpected grep error: %v", err)
+	}
+	if fp.bytesConsumed.Load() > totalCap || strings.Contains(string(out), "q.txt") {
+		t.Fatalf("MUTATION_KILL:agentapi-grep-total-cap 4MiB cap breached: bytes=%d", fp.bytesConsumed.Load())
 	}
 }
 
@@ -707,7 +836,10 @@ func TestMutKill_AgentAPI_GrepBinaryAndUTF8Skip(t *testing.T) {
 		},
 	}
 	out, err := agentapi.New(fp).Grep(context.Background(), "HIT", agentquery.SearchOptions{}, agentquery.HumanReadable)
-	if err != nil || strings.Contains(string(out), "a.bin") || strings.Contains(string(out), "b.txt") {
-		t.Fatalf("MUTATION_KILL:agentapi-grep-binary-skip binary/invalid-UTF8 matched: err=%v out=%s", err, out)
+	if err != nil {
+		t.Fatalf("unexpected grep error: %v", err)
+	}
+	if strings.Contains(string(out), "a.bin") || strings.Contains(string(out), "b.txt") {
+		t.Fatalf("MUTATION_KILL:agentapi-grep-binary-skip binary/invalid-UTF8 matched: out=%s", out)
 	}
 }

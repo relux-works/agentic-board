@@ -3,6 +3,8 @@ package remote_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -199,10 +201,16 @@ func TestServerStrictJSONDuplicateKeysAndPreStorageValidation(t *testing.T) {
 		{http.MethodPost, "/v1/projects/demo/elements", `{"type":"task","title":"a"}`, map[string]string{"If-Match": "rev-1"}},
 		{http.MethodPut, "/v1/projects/demo/elements/TASK-001/resources/a.txt", "hi", map[string]string{"X-Resource-Kind": "file", "X-Resource-Description": "%ZZ"}},
 		{http.MethodPut, "/v1/projects/demo/elements/TASK-001/resources/lnk", "https://example.com", map[string]string{"X-Resource-Kind": "link"}},
+		{http.MethodPut, "/v1/projects/demo/elements/TASK-001/resources/lnk", `{"name":"lnk","kind":"","uri":"docs/a"}`, map[string]string{"Content-Type": "application/json"}},
+		{http.MethodPut, "/v1/projects/demo/elements/TASK-001/resources/lnk", `{"kind":"link","uri":"docs/a"}`, map[string]string{"Content-Type": "application/json"}},
 		{http.MethodGet, "/v1/projects/demo/elements?blocked=notabool", "", nil},
+		{http.MethodGet, "/v1/projects/demo/elements?blocked=true&blocked=bad", "", nil},
+		{http.MethodGet, "/v1/projects/demo/elements?type=task&type=bug", "", nil},
 		{http.MethodGet, "/v1/projects/demo/elements?type=bogus", "", nil},
 		{http.MethodGet, "/v1/projects/demo/elements?status=bogus", "", nil},
 		{http.MethodGet, "/v1/projects/demo/elements?blocked=%ZZ", "", nil},
+		{http.MethodGet, "/v1/projects/demo/info?x=%ZZ", "", nil},
+		{http.MethodGet, "/v1/projects/demo/info?type=task", "", nil},
 		{http.MethodGet, "/v1/projects/demo/frontier?type=bogus", "", nil},
 		{http.MethodGet, "/v1/projects/demo/plan?scope=TASK-000", "", nil},
 		{http.MethodGet, "/v1/projects/demo/elements/TASK-000", "", nil},
@@ -211,6 +219,14 @@ func TestServerStrictJSONDuplicateKeysAndPreStorageValidation(t *testing.T) {
 		rec := doRaw(t, srv, tc.method, tc.path, []byte(tc.body), tc.hdr)
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("%s %s body=%s = %d, want 400 (resp=%s)", tc.method, tc.path, tc.body, rec.Code, rec.Body.String())
+		}
+	}
+	// Oversized GET bodies MUST return 413 payload_too_large with 0 OpenProject calls!
+	oversized := bytes.Repeat([]byte("x"), model.MaxJSONBytes+64)
+	for _, path := range []string{"/v1/projects", "/v1/projects/demo/info", "/v1/projects/demo/elements"} {
+		rec := doRaw(t, srv, http.MethodGet, path, oversized, nil)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized GET %s = %d, want 413 (resp=%s)", path, rec.Code, rec.Body.String())
 		}
 	}
 	if openCalled != 0 {
@@ -485,7 +501,11 @@ func TestDelayedBodyTimeoutActiveDrainTypedCyclesAndExactCapExport(t *testing.T)
 		_ = resp.Body.Close()
 		reqDone <- resp.StatusCode
 	}()
-	<-inHandler
+	select {
+	case <-inHandler:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for active handler")
+	}
 	drainCancel()
 	select {
 	case err := <-drainDone:
@@ -493,15 +513,100 @@ func TestDelayedBodyTimeoutActiveDrainTypedCyclesAndExactCapExport(t *testing.T)
 	case <-time.After(30 * time.Millisecond):
 	}
 	close(releaseHandler)
-	if code := <-reqDone; code != http.StatusOK {
-		t.Fatalf("drained active request status = %d, want 200", code)
+	select {
+	case code := <-reqDone:
+		if code != http.StatusOK {
+			t.Fatalf("drained active request status = %d, want 200", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for drained request completion")
 	}
-	if err := <-drainDone; err != nil {
-		t.Fatalf("Serve drain error: %v", err)
+	select {
+	case err := <-drainDone:
+		if err != nil {
+			t.Fatalf("Serve drain error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Serve drain shutdown")
 	}
 
-	// 3. Typed []model.Cycle error detail parity + /export exact JSON without trailing newline.
-	cli, err := remote.NewClient(remote.ClientOptions{Endpoint: "http://" + addr, Project: "cyc"})
+	// 3. Live Unix socket refusal & stale Unix socket cleanup + rebind!
+	sockDir, err := os.MkdirTemp("/tmp", "ab-ucheck-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	liveSock := filepath.Join(sockDir, "live.sock")
+	activeLn, err := net.Listen("unix", liveSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveCheckSrv, err := remote.NewServer(remote.ServerOptions{
+		UnixSocket:  liveSock,
+		OpenProject: func(context.Context, string, bool) (model.DataProvider, error) { return nil, nil },
+	})
+	if err != nil {
+		_ = activeLn.Close()
+		t.Fatal(err)
+	}
+	if _, err := liveCheckSrv.Listen(); err == nil {
+		_ = activeLn.Close()
+		t.Fatal("Listen succeeded over an active live Unix socket")
+	}
+	if _, statErr := os.Lstat(liveSock); statErr != nil {
+		_ = activeLn.Close()
+		t.Fatalf("live Unix socket was unlinked on refused Listen: %v", statErr)
+	}
+	_ = activeLn.Close()
+	// Create a genuine stale Unix socket (listener closed without unlinking) and verify Listen rebinds cleanly!
+	staleSock := filepath.Join(sockDir, "stale.sock")
+	staleLn, err := net.Listen("unix", staleSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleLn.(*net.UnixListener).SetUnlinkOnClose(false)
+	_ = staleLn.Close()
+	staleSrv, err := remote.NewServer(remote.ServerOptions{
+		UnixSocket:  staleSock,
+		OpenProject: func(context.Context, string, bool) (model.DataProvider, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reboundLns, err := staleSrv.Listen()
+	if err != nil {
+		t.Fatalf("stale Unix socket was not cleaned up and rebound: %v", err)
+	}
+	for _, ln := range reboundLns {
+		_ = ln.Close()
+	}
+
+	// 4. HTTPS / TLS round-trip via real TLS listener + ClientOptions.HTTPClient.
+	tlsSrv, _ := newTestServer(t, "tls-tok")
+	tlsTS := httptest.NewTLSServer(tlsSrv)
+	defer tlsTS.Close()
+	tlsCli, err := remote.NewClient(remote.ClientOptions{
+		Endpoint:   tlsTS.URL,
+		Project:    "tlsproj",
+		Token:      "tls-tok",
+		HTTPClient: tlsTS.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tlsCli.Close()
+	if err := tlsCli.CreateProject(ctx, "tlsproj"); err != nil {
+		t.Fatalf("TLS CreateProject: %v", err)
+	}
+	if info, err := tlsCli.Info(ctx); err != nil || info.Project != "tlsproj" {
+		t.Fatalf("TLS Info: info=%+v err=%v", info, err)
+	}
+
+	// 5. Typed []model.Cycle error detail parity + exact 32 MiB snapshot Export/Import round-trip over HTTP (standard request budget)!
+	capSrv, _ := newTestServer(t, "")
+	capTS := httptest.NewServer(capSrv)
+	defer capTS.Close()
+	cli, err := remote.NewClient(remote.ClientOptions{Endpoint: capTS.URL, Project: "cyc"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -526,15 +631,49 @@ func TestDelayedBodyTimeoutActiveDrainTypedCyclesAndExactCapExport(t *testing.T)
 	if !ok || len(cycles) == 0 {
 		t.Fatalf("remote cycle details not decoded as []model.Cycle: %#v", me.Details)
 	}
-	// Raw /export response must NOT append a trailing newline (preserves exact 32 MiB round-trip!).
-	resp, err := http.Get("http://" + addr + "/v1/projects/cyc/export")
+	// Construct exact 32 MiB snapshot and verify HTTP Import -> HTTP Export (no trailing newline!) -> HTTP Import round-trip!
+	blob15 := bytes.Repeat([]byte("k"), 15<<20)
+	blobSum := sha256.Sum256(blob15)
+	blobHex := hex.EncodeToString(blobSum[:])
+	makeExactSnap := func(target int) model.Snapshot {
+		s := model.Snapshot{
+			Project: "cyc", SchemaVersion: model.SchemaVersion, Revision: 3,
+			Counters: map[string]uint64{"task": 1},
+			Elements: []model.Element{{
+				ID: "TASK-001", Type: "task", Title: "exact", Status: "open", Priority: "medium",
+				Resources: []model.Resource{{Name: "b.bin", Kind: "file", SHA256: blobHex, Size: int64(len(blob15))}},
+			}},
+			Blobs: map[string][]byte{"TASK-001/b.bin": blob15},
+		}
+		base, _ := json.Marshal(s)
+		pad := target - len(base)
+		s.Elements[0].Description = strings.Repeat("p", pad)
+		raw, _ := json.Marshal(s)
+		if delta := len(raw) - target; delta != 0 {
+			s.Elements[0].Description = strings.Repeat("p", pad-delta)
+		}
+		return s
+	}
+	exactSnap := makeExactSnap(model.MaxSnapshotBytes)
+	rawExact, _ := json.Marshal(exactSnap)
+	if len(rawExact) != model.MaxSnapshotBytes {
+		t.Fatalf("constructed exact snapshot len=%d, want %d", len(rawExact), model.MaxSnapshotBytes)
+	}
+	if _, err := cli.Import(ctx, exactSnap, nil); err != nil {
+		t.Fatalf("exact 32 MiB HTTP Import failed: %v", err)
+	}
+	resp, err := http.Get(capTS.URL + "/v1/projects/cyc/export")
 	if err != nil {
 		t.Fatal(err)
 	}
 	rawExp, err := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if err != nil || len(rawExp) == 0 || rawExp[len(rawExp)-1] == '\n' {
-		t.Fatalf("/export appended trailing newline or failed: len=%d last=%q err=%v", len(rawExp), rawExp[len(rawExp)-1], err)
+	if err != nil || len(rawExp) != model.MaxSnapshotBytes || rawExp[len(rawExp)-1] == '\n' {
+		t.Fatalf("exact 32 MiB HTTP /export len=%d last=%q err=%v", len(rawExp), rawExp[len(rawExp)-1], err)
+	}
+	overSnap := makeExactSnap(model.MaxSnapshotBytes + 1)
+	if _, err := cli.Import(ctx, overSnap, nil); !errors.Is(err, model.ErrPayloadTooLarge) {
+		t.Fatalf("32 MiB + 1 HTTP Import = %v, want ErrPayloadTooLarge", err)
 	}
 }
 
@@ -692,5 +831,27 @@ func TestMutKill_Remote_Uint64Details(t *testing.T) {
 	gotAct, ok2 := me.Details["actual"].(uint64)
 	if !ok1 || !ok2 || gotExp != bigExp || gotAct != bigAct {
 		t.Fatalf("MUTATION_KILL:remote-uint64-details uint64 details lost precision: %#v", me.Details)
+	}
+}
+
+func TestMutKill_Remote_ClientAttachNilReader(t *testing.T) {
+	cli, err := remote.NewClient(remote.ClientOptions{Endpoint: "http://127.0.0.1:1", Project: "demo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	if _, _, err := cli.AttachResource(context.Background(), "TASK-001", model.ResourceInput{Kind: model.ResourceKindFile, Name: "a.txt"}, nil, nil); !errors.Is(err, model.ErrInvalidResource) {
+		t.Fatalf("MUTATION_KILL:remote-client-attach-nil-reader expected ErrInvalidResource, got %v", err)
+	}
+}
+
+func TestMutKill_Remote_ClientAttachUnknownKind(t *testing.T) {
+	cli, err := remote.NewClient(remote.ClientOptions{Endpoint: "http://127.0.0.1:1", Project: "demo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	if _, _, err := cli.AttachResource(context.Background(), "TASK-001", model.ResourceInput{Kind: "bogus", Name: "a.txt"}, nil, nil); !errors.Is(err, model.ErrInvalidResource) {
+		t.Fatalf("MUTATION_KILL:remote-client-attach-unknown-kind expected ErrInvalidResource, got %v", err)
 	}
 }

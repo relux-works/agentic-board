@@ -275,27 +275,32 @@ func run22MethodTrace(t *testing.T, p model.DataProvider) traceResult {
 		t.Fatalf("concurrent claim wins=%d fails=%d, want 1 / %d", wins, fails, workers-1)
 	}
 
-	// 7. Release, AddNote, ChecklistOp, Update
+	// 7. Release, AddNote, ChecklistOp (recording every revision and resulting state!)
 	gotT1, rev, err := p.Get(ctx, t1.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, rev, err = p.Release(ctx, t1.ID, model.ReleaseInput{Assignee: gotT1.Assignee, Status: model.StatusOpen, Note: "handing off"}, &rev)
-	if err != nil {
-		t.Fatalf("Release: %v", err)
+	tr.revisions = append(tr.revisions, rev)
+	relT1, rev, err := p.Release(ctx, t1.ID, model.ReleaseInput{Assignee: gotT1.Assignee, Status: model.StatusOpen, Note: "handing off"}, &rev)
+	if err != nil || relT1.Assignee != "" || relT1.Status != model.StatusOpen {
+		t.Fatalf("Release = %+v err=%v", relT1, err)
 	}
-	_, rev, err = p.AddNote(ctx, t1.ID, "lead", "progress note", &rev)
-	if err != nil {
-		t.Fatalf("AddNote: %v", err)
+	tr.revisions = append(tr.revisions, rev)
+	notedT1, rev, err := p.AddNote(ctx, t1.ID, "lead", "progress note", &rev)
+	if err != nil || len(notedT1.Notes) != 2 {
+		t.Fatalf("AddNote = %+v err=%v", notedT1, err)
 	}
-	_, rev, err = p.ChecklistOp(ctx, t1.ID, model.ChecklistAction{Op: "add", Text: "verify parity"}, &rev)
-	if err != nil {
-		t.Fatalf("Checklist add: %v", err)
+	tr.revisions = append(tr.revisions, rev)
+	chkAdd, rev, err := p.ChecklistOp(ctx, t1.ID, model.ChecklistAction{Op: "add", Text: "verify parity"}, &rev)
+	if err != nil || len(chkAdd.Checklist) != 1 || chkAdd.Checklist[0].Done {
+		t.Fatalf("Checklist add = %+v err=%v", chkAdd, err)
 	}
-	_, rev, err = p.ChecklistOp(ctx, t1.ID, model.ChecklistAction{Op: "done", Index: 1}, &rev)
-	if err != nil {
-		t.Fatalf("Checklist done: %v", err)
+	tr.revisions = append(tr.revisions, rev)
+	chkDone, rev, err := p.ChecklistOp(ctx, t1.ID, model.ChecklistAction{Op: "done", Index: 1}, &rev)
+	if err != nil || len(chkDone.Checklist) != 1 || !chkDone.Checklist[0].Done {
+		t.Fatalf("Checklist done = %+v err=%v", chkDone, err)
 	}
+	tr.revisions = append(tr.revisions, rev)
 
 	// 8. Resources: non-empty UTF-8/percent/plus file, 0-byte file, link, ListResources, ReadResource, RemoveResource
 	resName := "docs/100%+café.txt"
@@ -339,7 +344,13 @@ func run22MethodTrace(t *testing.T, p model.DataProvider) traceResult {
 	}
 	tr.resLinkURI = lMeta.URI
 
-	// 9. Plan, Frontier, Diagnose
+	// 9. Plan (including malformed scope parity!), Frontier, Diagnose
+	if _, _, badScopeErr := p.Plan(ctx, model.PlanOptions{ScopeID: "TASK-000"}); !errors.Is(badScopeErr, model.ErrInvalidRequest) {
+		t.Fatalf("Plan malformed scope = %v, want ErrInvalidRequest", badScopeErr)
+	} else {
+		badME, _ := model.AsError(badScopeErr)
+		tr.errCodes = append(tr.errCodes, badME.Code)
+	}
 	plan, _, err := p.Plan(ctx, model.PlanOptions{Active: true})
 	if err != nil || !plan.Usable {
 		t.Fatalf("Plan = %+v err=%v", plan, err)
@@ -361,19 +372,22 @@ func run22MethodTrace(t *testing.T, p model.DataProvider) traceResult {
 	}
 	tr.healthy = diag.Healthy
 
-	// 10. Unlink, RemoveResource, Delete, Export, Import round-trip
+	// 10. Unlink, RemoveResource, Delete, Export, Import round-trip (recording all revisions)
 	_, rev, err = p.Unlink(ctx, t2.ID, t1.ID, &rev)
 	if err != nil {
 		t.Fatalf("Unlink: %v", err)
 	}
+	tr.revisions = append(tr.revisions, rev)
 	rev, err = p.RemoveResource(ctx, t1.ID, "empty.bin", &rev)
 	if err != nil {
 		t.Fatalf("RemoveResource: %v", err)
 	}
+	tr.revisions = append(tr.revisions, rev)
 	rev, err = p.Delete(ctx, t2.ID, &rev)
 	if err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
+	tr.revisions = append(tr.revisions, rev)
 	snap, err := p.Export(ctx)
 	if err != nil || snap.Revision != rev {
 		t.Fatalf("Export = rev=%d err=%v", snap.Revision, err)
@@ -383,6 +397,7 @@ func run22MethodTrace(t *testing.T, p model.DataProvider) traceResult {
 	if err != nil || newRev != rev+1 {
 		t.Fatalf("Import round-trip = %d want %d err=%v", newRev, rev+1, err)
 	}
+	tr.revisions = append(tr.revisions, newRev)
 	finalInfo, err := p.Info(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -479,9 +494,34 @@ type agentParitySnapshot struct {
 	enumHintOut       string
 	enumHintExit      int
 	dryRunOut         string
-	chainedIDs        []string
+	chainedCreateOut  string
 	confirmedDestrOut string
+	finalBoardIDs     []string
+	finalTask1Res     int
 	finalRev          model.Revision
+}
+
+func normalizeTimestamps(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			if k == "created_at" || k == "updated_at" {
+				out[k] = "<TS>"
+			} else {
+				out[k] = normalizeTimestamps(item)
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(val))
+		for i, item := range val {
+			out[i] = normalizeTimestamps(item)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 // interleaveAfterFirstCreate performs one external concurrent board write
@@ -552,8 +592,22 @@ func runAgentFacingAPITrace(t *testing.T, p model.DataProvider) agentParitySnaps
 	out.repoExact = string(b)
 
 	b, err = eng.Query(ctx, `summary()`, agentquery.HumanReadable)
-	if err != nil || strings.Contains(string(b), `"mode"`) || !strings.Contains(string(b), `"frontier_count"`) {
+	if err != nil || strings.Contains(string(b), `"mode"`) {
 		t.Fatalf("summary(): err=%v out=%s", err, b)
+	}
+	var sumObj struct {
+		Project       string         `json:"project"`
+		Revision      model.Revision `json:"revision"`
+		TotalElements int            `json:"total_elements"`
+		ByType        map[string]int `json:"by_type"`
+		ByStatus      map[string]int `json:"by_status"`
+		FrontierCount int            `json:"frontier_count"`
+		BlockedCount  int            `json:"blocked_count"`
+	}
+	if err := json.Unmarshal(b, &sumObj); err != nil || sumObj.Project != "agentparity" ||
+		sumObj.Revision != rev || sumObj.TotalElements != 3 || sumObj.FrontierCount != 0 || sumObj.BlockedCount != 1 ||
+		sumObj.ByType["epic"] != 1 || sumObj.ByType["task"] != 2 || sumObj.ByStatus["open"] != 3 {
+		t.Fatalf("unexpected summary payload: %s", b)
 	}
 	out.summaryJSON = string(b)
 
@@ -609,7 +663,7 @@ func runAgentFacingAPITrace(t *testing.T, p model.DataProvider) agentParitySnaps
 	}
 	out.dryRunOut = string(b)
 
-	// Chained CAS batch create + verified created IDs/revisions + confirmed destructive delete & remove_resource outputs
+	// Chained CAS batch create + exact expected IDs, titles, revisions + full normalized JSON parity!
 	createOut, err := eng.Mutate(ctx, `create(type=task, title="A;B"); create(type=task, title="C")`, agentapi.MutateOptions{Mode: agentquery.HumanReadable, Expected: &rev})
 	if err != nil {
 		t.Fatalf("chained CAS create: %v out=%s", err, createOut)
@@ -624,12 +678,19 @@ func runAgentFacingAPITrace(t *testing.T, p model.DataProvider) agentParitySnaps
 			Revision model.Revision `json:"revision"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal(createOut, &createOutcomes); err != nil || len(createOutcomes) != 2 || !createOutcomes[0].Ok || !createOutcomes[1].Ok {
+	if err := json.Unmarshal(createOut, &createOutcomes); err != nil || len(createOutcomes) != 2 ||
+		!createOutcomes[0].Ok || !createOutcomes[1].Ok ||
+		createOutcomes[0].Result.Element.ID != "TASK-003" || createOutcomes[0].Result.Element.Title != "A;B" || createOutcomes[0].Result.Revision != rev+1 ||
+		createOutcomes[1].Result.Element.ID != "TASK-004" || createOutcomes[1].Result.Element.Title != "C" || createOutcomes[1].Result.Revision != rev+2 {
 		t.Fatalf("unexpected chained create output: %s", createOut)
 	}
-	out.chainedIDs = []string{createOutcomes[0].Result.Element.ID, createOutcomes[1].Result.Element.ID}
+	var rawCreateAny any
+	_ = json.Unmarshal(createOut, &rawCreateAny)
+	normCreate, _ := json.Marshal(normalizeTimestamps(rawCreateAny))
+	out.chainedCreateOut = string(normCreate)
 
-	// Interleaved concurrent external write mid-batch -> stmt 1 ok, stmt 2 revision_conflict (exit 4), stmt 3 SKIPPED!
+	// Interleaved concurrent external write mid-batch -> stmt 1 ok (full result preserved!),
+	// stmt 2 revision_conflict with exact expected/actual details (exit 4), stmt 3 SKIPPED!
 	curInfo, err := p.Info(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -648,12 +709,13 @@ func runAgentFacingAPITrace(t *testing.T, p model.DataProvider) agentParitySnaps
 	if err := json.Unmarshal(ib, &interOutcomes); err != nil || len(interOutcomes) != 3 ||
 		!interOutcomes[0].Ok || interOutcomes[1].Ok || interOutcomes[2].Ok ||
 		len(interOutcomes[1].Errors) == 0 || interOutcomes[1].Errors[0].Code != model.CodeRevisionConflict ||
+		interOutcomes[1].Details["expected"] != float64(interleaveRev+1) || interOutcomes[1].Details["actual"] != float64(interleaveRev+2) ||
 		len(interOutcomes[2].Errors) == 0 || interOutcomes[2].Errors[0].Code != "SKIPPED" {
 		t.Fatalf("unexpected interleaved CAS outcomes: %s", ib)
 	}
-	// Strip wall-clock timestamps from stmt 0 result when comparing across backends.
-	interOutcomes[0].Result = "ok"
-	normInter, _ := json.Marshal(interOutcomes)
+	var rawInterAny any
+	_ = json.Unmarshal(ib, &rawInterAny)
+	normInter, _ := json.Marshal(normalizeTimestamps(rawInterAny))
 	out.interleaveOut = string(normInter)
 
 	destrOut, err := eng.Mutate(ctx, `delete(TASK-002); remove_resource(TASK-001, name="spec.md")`, agentapi.MutateOptions{Mode: agentquery.HumanReadable, Confirm: true})
@@ -668,6 +730,19 @@ func runAgentFacingAPITrace(t *testing.T, p model.DataProvider) agentParitySnaps
 	out.finalRev = info.Revision
 	if out.finalRev != rev+6 {
 		t.Fatalf("finalRev = %d, want %d", out.finalRev, rev+6)
+	}
+	finalEls, finalListRev, err := p.List(ctx, model.ListFilter{})
+	if err != nil || finalListRev != out.finalRev {
+		t.Fatalf("final List: rev=%d want %d err=%v", finalListRev, out.finalRev, err)
+	}
+	for _, el := range finalEls {
+		out.finalBoardIDs = append(out.finalBoardIDs, el.ID)
+		if el.ID == "TASK-001" {
+			out.finalTask1Res = len(el.Resources)
+		}
+	}
+	if !reflect.DeepEqual(out.finalBoardIDs, []string{"EPIC-001", "TASK-001", "TASK-003", "TASK-004", "TASK-005"}) || out.finalTask1Res != 0 {
+		t.Fatalf("unexpected final board state: ids=%v task1Res=%d", out.finalBoardIDs, out.finalTask1Res)
 	}
 	return out
 }
@@ -732,11 +807,22 @@ func TestPackagingManifestSchema9AndDependencyHygiene(t *testing.T) {
 	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
 		t.Fatalf("parse agent-skill.json: %v", err)
 	}
+	// Require explicit non-null presence of runtime_roots ([]) and dependencies ({})!
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(rawManifest, &rawFields); err != nil {
+		t.Fatalf("parse raw manifest fields: %v", err)
+	}
+	if strings.TrimSpace(string(rawFields["runtime_roots"])) != "[]" {
+		t.Fatalf("runtime_roots must be explicit non-null [], got %q", string(rawFields["runtime_roots"]))
+	}
+	if strings.TrimSpace(string(rawFields["dependencies"])) != "{}" {
+		t.Fatalf("dependencies must be explicit non-null {}, got %q", string(rawFields["dependencies"]))
+	}
 	if manifest.SchemaVersion != 9 || manifest.Name != "agentic-board" || manifest.Version != "0.2.0" {
 		t.Fatalf("manifest header schema=%d name=%q version=%q, want 9 / agentic-board / 0.2.0", manifest.SchemaVersion, manifest.Name, manifest.Version)
 	}
-	if len(manifest.RuntimeRoots) != 0 || !reflect.DeepEqual(manifest.BuildRoots, []string{"tools/agentic-board"}) {
-		t.Fatalf("roots runtime=%v build=%v", manifest.RuntimeRoots, manifest.BuildRoots)
+	if !reflect.DeepEqual(manifest.BuildRoots, []string{"tools/agentic-board"}) {
+		t.Fatalf("roots build=%v", manifest.BuildRoots)
 	}
 	wantInclude := []string{"SKILL.md", "agent-skill.json", "references/**", "tools/agentic-board/**"}
 	wantExclude := []string{"**/*_test.go", "tools/agentic-board/cmd/mutgate/**"}
@@ -760,24 +846,34 @@ func TestPackagingManifestSchema9AndDependencyHygiene(t *testing.T) {
 	if !reflect.DeepEqual(manifest.Commands, wantCommands) {
 		t.Fatalf("commands = %+v, want %+v", manifest.Commands, wantCommands)
 	}
-	if len(manifest.Dependencies) != 0 {
-		t.Fatalf("expected empty manifest dependencies, got %+v", manifest.Dependencies)
-	}
 
-	// 2. Validate go.mod permits ONLY first-party agentquery v1.8.0 (AB-CLI-008) and strict runtime-import allowlist.
+	// 2. Validate exact go.mod module, Go version, single first-party agentquery v1.8.0 dep, and runtime-import allowlist.
 	modDir := filepath.Join(repoRoot, "tools", "agentic-board")
 	rawMod, err := os.ReadFile(filepath.Join(modDir, "go.mod"))
 	if err != nil {
 		t.Fatalf("read go.mod: %v", err)
 	}
+	var modDecl, goDecl string
 	var requires []string
 	for _, line := range strings.Split(string(rawMod), "\n") {
 		trim := strings.TrimSpace(line)
-		if trim == "" || strings.HasPrefix(trim, "//") || strings.HasPrefix(trim, "module ") || strings.HasPrefix(trim, "go ") || trim == "require (" || trim == ")" {
+		if trim == "" || strings.HasPrefix(trim, "//") || trim == "require (" || trim == ")" {
 			continue
 		}
-		trim = strings.TrimPrefix(trim, "require ")
-		requires = append(requires, trim)
+		switch {
+		case strings.HasPrefix(trim, "module "):
+			modDecl = strings.TrimSpace(strings.TrimPrefix(trim, "module "))
+		case strings.HasPrefix(trim, "go "):
+			goDecl = strings.TrimSpace(strings.TrimPrefix(trim, "go "))
+		default:
+			requires = append(requires, strings.TrimPrefix(trim, "require "))
+		}
+	}
+	if modDecl != "github.com/relux-works/agentic-board" {
+		t.Fatalf("go.mod module = %q, want github.com/relux-works/agentic-board", modDecl)
+	}
+	if goDecl != "1.25.5" {
+		t.Fatalf("go.mod go version = %q, want 1.25.5", goDecl)
 	}
 	wantRequires := []string{"github.com/relux-works/skill-agent-facing-api/agentquery v1.8.0"}
 	if !reflect.DeepEqual(requires, wantRequires) {

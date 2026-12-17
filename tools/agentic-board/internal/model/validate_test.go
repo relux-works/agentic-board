@@ -169,6 +169,12 @@ func TestValidationAndStrictJSON(t *testing.T) {
 		"multiline-author": func(s *BoardState) {
 			s.Elements[0].Notes = []Note{{ID: "N-1", Author: "bad\nauthor", Text: "ok"}}
 		},
+		"noncanonical-parent": func(s *BoardState) {
+			s.Elements[0].ParentID = "epic-001"
+		},
+		"noncanonical-blocker": func(s *BoardState) {
+			s.Elements[0].BlockedBy = []string{"task-002"}
+		},
 	} {
 		st := validState()
 		mutate(st)
@@ -189,6 +195,12 @@ func TestMutKill_Model_AllowedParentEpic(t *testing.T) {
 func TestMutKill_Model_ValidElementIDZero(t *testing.T) {
 	if ValidElementID("TASK-000") {
 		t.Fatalf("MUTATION_KILL:model-valid-element-id-zero TASK-000 must be rejected")
+	}
+}
+
+func TestMutKill_Model_BlobDigestGrammar(t *testing.T) {
+	if ValidSHA256(strings.Repeat("A", 64)) || ValidSHA256("abcd") {
+		t.Fatalf("MUTATION_KILL:model-blob-digest-grammar non-canonical uppercase/short SHA256 accepted")
 	}
 }
 

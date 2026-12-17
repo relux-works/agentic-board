@@ -53,10 +53,13 @@ func (m *memory) cloneState() (model.BoardState, error) {
 	return s, err
 }
 
-func (m *memory) ReadBlob(_ context.Context, sha string) (io.ReadCloser, error) {
+func (m *memory) ReadBlob(_ context.Context, sha string, expectedSize int64) (io.ReadCloser, error) {
 	b, ok := m.blobs[sha]
 	if !ok {
 		return nil, model.NewError(model.CodeNotFound, "blob missing: "+sha)
+	}
+	if expectedSize >= 0 && int64(len(b)) != expectedSize {
+		return nil, model.NewError(model.CodeStorageError, "blob size mismatch: "+sha)
 	}
 	return io.NopCloser(bytes.NewReader(b)), nil
 }
@@ -386,6 +389,10 @@ func TestPlanScopeAndFrontier(t *testing.T) {
 	_, _, err = e.Frontier(ctx, model.FrontierOptions{Type: "bogus"})
 	code(t, err, model.ErrInvalidRequest)
 	_, _, err = e.Plan(ctx, model.PlanOptions{ScopeID: "missing"})
+	code(t, err, model.ErrInvalidRequest)
+	_, _, err = e.Plan(ctx, model.PlanOptions{ScopeID: "TASK-000"})
+	code(t, err, model.ErrInvalidRequest)
+	_, _, err = e.Plan(ctx, model.PlanOptions{ScopeID: "EPIC-999"})
 	code(t, err, model.ErrNotFound)
 }
 
@@ -563,6 +570,70 @@ func TestSnapshotTotalBlobBudgetAndSerializedCap(t *testing.T) {
 	}
 	_, _, err = ValidateSnapshot(snap)
 	code(t, err, model.ErrPayloadTooLarge)
+
+	// Exact 20 MiB logical blob budget accepted vs 20 MiB + 1 refused!
+	exact10 := bytes.Repeat([]byte("a"), 10<<20)
+	shaExact10 := digest(exact10)
+	exact20Snap := model.Snapshot{
+		Project: "fixture", SchemaVersion: model.SchemaVersion,
+		Counters: map[string]uint64{"task": 2},
+		Elements: []model.Element{
+			{ID: "TASK-001", Type: "task", Title: "a", Status: "open", Priority: "medium", Resources: []model.Resource{{Name: "a", Kind: "file", SHA256: shaExact10, Size: int64(len(exact10))}}},
+			{ID: "TASK-002", Type: "task", Title: "b", Status: "open", Priority: "medium", Resources: []model.Resource{{Name: "b", Kind: "file", SHA256: shaExact10, Size: int64(len(exact10))}}},
+		},
+		Blobs: map[string][]byte{"TASK-001/a": exact10, "TASK-002/b": exact10},
+	}
+	if _, _, err := ValidateSnapshot(exact20Snap); err != nil {
+		t.Fatalf("exact 20 MiB logical blob budget refused: %v", err)
+	}
+	overOne := append(slices.Clone(exact10), 'b')
+	exact20Plus1 := exact20Snap
+	exact20Plus1.Elements = slices.Clone(exact20Snap.Elements)
+	exact20Plus1.Elements[1].Resources = []model.Resource{{Name: "b", Kind: "file", SHA256: digest(overOne), Size: int64(len(overOne))}}
+	exact20Plus1.Blobs = map[string][]byte{"TASK-001/a": exact10, "TASK-002/b": overOne}
+	_, _, err = ValidateSnapshot(exact20Plus1)
+	code(t, err, model.ErrPayloadTooLarge)
+
+	// Exact serialized 32 MiB boundary: cap-1 ACCEPTED, cap ACCEPTED, cap+1 REFUSED!
+	makeExactSerialized := func(target int) model.Snapshot {
+		blob15 := bytes.Repeat([]byte("k"), 15<<20) // 15 MiB -> 20 MiB base64
+		s := model.Snapshot{
+			Project: "fixture", SchemaVersion: model.SchemaVersion,
+			Counters: map[string]uint64{"task": 1},
+			Elements: []model.Element{{
+				ID: "TASK-001", Type: "task", Title: "cap", Status: "open", Priority: "medium",
+				Resources: []model.Resource{{Name: "b.bin", Kind: "file", SHA256: digest(blob15), Size: int64(len(blob15))}},
+			}},
+			Blobs: map[string][]byte{"TASK-001/b.bin": blob15},
+		}
+		baseRaw, mErr := json.Marshal(s)
+		clean(t, mErr)
+		pad := target - len(baseRaw)
+		if pad < 0 {
+			t.Fatalf("base snapshot %d exceeds target %d", len(baseRaw), target)
+		}
+		s.Elements[0].Description = strings.Repeat("p", pad)
+		// Adjust once if description key itself was omitempty.
+		raw, mErr := json.Marshal(s)
+		clean(t, mErr)
+		if delta := len(raw) - target; delta != 0 {
+			s.Elements[0].Description = strings.Repeat("p", pad-delta)
+		}
+		raw, mErr = json.Marshal(s)
+		clean(t, mErr)
+		if len(raw) != target {
+			t.Fatalf("constructed snapshot len=%d, want %d", len(raw), target)
+		}
+		return s
+	}
+	if _, _, err := ValidateSnapshot(makeExactSerialized(model.MaxSnapshotBytes - 1)); err != nil {
+		t.Fatalf("cap-1 snapshot refused: %v", err)
+	}
+	if _, _, err := ValidateSnapshot(makeExactSerialized(model.MaxSnapshotBytes)); err != nil {
+		t.Fatalf("exact 32 MiB snapshot refused: %v", err)
+	}
+	_, _, err = ValidateSnapshot(makeExactSerialized(model.MaxSnapshotBytes + 1))
+	code(t, err, model.ErrPayloadTooLarge)
 }
 
 func TestDamagedHierarchyLinkScopedPlanAndCombinedPatchRegressions(t *testing.T) {
@@ -617,6 +688,17 @@ func TestDamagedHierarchyLinkScopedPlanAndCombinedPatchRegressions(t *testing.T)
 	if !slices.Contains(plan.CriticalPath, inScopeClean.ID) {
 		t.Fatalf("scoped plan dropped clean schedulable node %s: %+v", inScopeClean.ID, plan)
 	}
+	// TotalElements MUST count all eligible in-scope candidates (including unschedulable cycle members/dependents)!
+	if plan.TotalElements != 3 {
+		t.Fatalf("scoped plan TotalElements = %d, want 3 (2 unschedulable + 1 scheduled): %+v", plan.TotalElements, plan)
+	}
+	scheduledCount := 0
+	for _, ph := range plan.Phases {
+		scheduledCount += len(ph.Elements)
+	}
+	if scheduledCount != 1 {
+		t.Fatalf("scoped plan scheduled %d elements, want 1", scheduledCount)
+	}
 
 	// 3. Combined patch (reopen done blocker + valid parent change) returns ErrDependencyConflict with blocking_ids!
 	e3, _ := fixture()
@@ -670,6 +752,15 @@ func TestMutKill_Domain_CycleRejected(t *testing.T) {
 	}
 }
 
+func TestMutKill_Domain_AncestryBlockedEdge(t *testing.T) {
+	e, _ := fixture()
+	ep := create(t, e, "epic", "")
+	t1 := create(t, e, "task", ep.ID)
+	if _, _, err := e.Link(t.Context(), t1.ID, ep.ID, nil); !errors.Is(err, model.ErrDependencyConflict) {
+		t.Fatalf("MUTATION_KILL:domain-ancestry-blocked-edge expected ErrDependencyConflict, got %v", err)
+	}
+}
+
 func TestMutKill_Domain_BlockedGuard(t *testing.T) {
 	e, _ := fixture()
 	a := create(t, e, "task", "")
@@ -686,6 +777,15 @@ func TestMutKill_Domain_ClaimTerminalRefused(t *testing.T) {
 	clean(t, err)
 	if _, _, err := e.Claim(t.Context(), a.ID, model.ClaimInput{Assignee: "w1"}, nil); !errors.Is(err, model.ErrDependencyConflict) {
 		t.Fatalf("MUTATION_KILL:domain-claim-terminal expected ErrDependencyConflict, got %v", err)
+	}
+}
+
+func TestMutKill_Domain_ClaimBlockedRefused(t *testing.T) {
+	e, _ := fixture()
+	a := create(t, e, "task", "")
+	b := create(t, e, "task", "", a.ID)
+	if _, _, err := e.Claim(t.Context(), b.ID, model.ClaimInput{Assignee: "w1"}, nil); !errors.Is(err, model.ErrBlocked) {
+		t.Fatalf("MUTATION_KILL:domain-claim-blocked expected ErrBlocked, got %v", err)
 	}
 }
 
@@ -709,6 +809,14 @@ func TestMutKill_Domain_ReleaseTerminalRefused(t *testing.T) {
 	}
 }
 
+func TestMutKill_Domain_ReleaseStatusRefused(t *testing.T) {
+	e, _ := fixture()
+	a := create(t, e, "task", "")
+	if _, _, err := e.Release(t.Context(), a.ID, model.ReleaseInput{Status: "done"}, nil); !errors.Is(err, model.ErrInvalidRequest) {
+		t.Fatalf("MUTATION_KILL:domain-release-status expected ErrInvalidRequest, got %v", err)
+	}
+}
+
 func TestMutKill_Domain_ReleaseOwnership(t *testing.T) {
 	e, _ := fixture()
 	a := create(t, e, "task", "")
@@ -716,6 +824,13 @@ func TestMutKill_Domain_ReleaseOwnership(t *testing.T) {
 	clean(t, err)
 	if _, _, err := e.Release(t.Context(), a.ID, model.ReleaseInput{Assignee: "w2"}, nil); !errors.Is(err, model.ErrAlreadyClaimed) {
 		t.Fatalf("MUTATION_KILL:domain-release-ownership expected ErrAlreadyClaimed, got %v", err)
+	}
+}
+
+func TestMutKill_Domain_ListInvalidFilter(t *testing.T) {
+	e, _ := fixture()
+	if _, _, err := e.List(t.Context(), model.ListFilter{Type: "bogus"}); !errors.Is(err, model.ErrInvalidRequest) {
+		t.Fatalf("MUTATION_KILL:domain-list-invalid-filter expected ErrInvalidRequest, got %v", err)
 	}
 }
 
@@ -760,6 +875,13 @@ func TestMutKill_Domain_ImportProjectMismatch(t *testing.T) {
 	snap.Project = "other"
 	if _, err := e.Import(t.Context(), snap, nil); !errors.Is(err, model.ErrInvalidRequest) {
 		t.Fatalf("MUTATION_KILL:domain-import-project-mismatch expected ErrInvalidRequest, got %v", err)
+	}
+}
+
+func TestMutKill_Domain_SnapshotRequiredCollections(t *testing.T) {
+	snap := model.Snapshot{Project: "fixture", SchemaVersion: model.SchemaVersion, Counters: nil, Elements: nil, Blobs: nil}
+	if _, _, err := ValidateSnapshot(snap); !errors.Is(err, model.ErrInvalidRequest) {
+		t.Fatalf("MUTATION_KILL:domain-snapshot-required-collections accepted nil snapshot collections: %v", err)
 	}
 }
 

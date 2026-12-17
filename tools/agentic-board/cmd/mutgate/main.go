@@ -1,5 +1,6 @@
 // Command mutgate runs a non-vacuous targeted Go mutation gate over critical
-// domain, storage, wire, agentapi, and CLI guards, requiring 100% mutant kill-rate.
+// domain, storage, wire, agentapi, and CLI guards, requiring 100% mutant kill-rate
+// across an independently verified CONF-001..004 required inventory.
 package main
 
 import (
@@ -27,8 +28,88 @@ type mutant struct {
 	Replace string // mutated code that MUST still compile cleanly
 }
 
+// requiredInventory independently mandates every guard required by CONF-001..004 §3
+// so mutgate verifies inventory completeness independently of registry length.
+var requiredInventory = []string{
+	// CONF-001: model & domain
+	"model-allowed-parent-epic",
+	"model-valid-element-id-zero",
+	"model-blob-digest-grammar",
+	"model-resource-name-whitespace",
+	"model-link-uri-scheme-smuggling",
+	"model-strict-json-casefold",
+	"model-exit-code-conflict",
+	"model-manifest-schema-version",
+	"model-manifest-required-collections",
+	"domain-cycle-rejected",
+	"domain-ancestry-blocked-edge",
+	"domain-blocked-guard",
+	"domain-claim-terminal",
+	"domain-claim-blocked",
+	"domain-claim-ownership",
+	"domain-release-terminal",
+	"domain-release-status",
+	"domain-release-ownership",
+	"domain-list-invalid-filter",
+	"domain-delete-referenced",
+	"domain-active-plan-cancelled",
+	"domain-reopen-done-blocker",
+	"domain-import-project-mismatch",
+	"domain-snapshot-required-collections",
+	"domain-snapshot-sha-mismatch",
+	"domain-snapshot-blob-budget",
+	// CONF-002: localfs & discovery
+	"localfs-cas-conflict",
+	"localfs-open-missing-refusal",
+	"localfs-init-exists-refusal",
+	"localfs-manifest-size-cap",
+	"localfs-inroot-symlink",
+	"localfs-reused-blob-dir-sync",
+	"localfs-commit-root-sync-barrier",
+	"localfs-completeness-skips-gc",
+	"localfs-gc-canonical-case",
+	"localfs-recovery-blobs-sync-barrier",
+	"localfs-recovery-sync-barrier",
+	"localfs-expected-project-load",
+	"localfs-discover-remote",
+	"localfs-discover-malformed-config",
+	// CONF-003: remote server, client, & server CLI
+	"remote-auth-gate",
+	"remote-auth-health-method",
+	"remote-info-target-sanitize",
+	"remote-nonloopback-token",
+	"remote-wire-path-noclean",
+	"remote-ifmatch-strict",
+	"remote-maxbytes-413",
+	"remote-uint64-details",
+	"remote-client-attach-nil-reader",
+	"remote-client-attach-unknown-kind",
+	"servercli-empty-flag",
+	"servercli-positional-refusal",
+	"servercli-symlink-project",
+	"servercli-project-mismatch",
+	// CONF-004: agentapi & CLI
+	"agentapi-q-readonly",
+	"agentapi-m-writeonly",
+	"agentapi-destructive-confirm",
+	"agentapi-reserved-dryrun",
+	"agentapi-dup-key-refusal",
+	"agentapi-batch-cas-advance",
+	"agentapi-grep-file-cap",
+	"agentapi-grep-total-cap",
+	"agentapi-grep-binary-skip",
+	"cli-triple-dash",
+	"cli-double-dash-literal",
+	"cli-empty-store",
+	"cli-empty-dir-refusal",
+	"cli-empty-note-refusal",
+	"cli-ifmatch-strict",
+	"cli-update-bare",
+	"cli-plan-exclusive",
+}
+
 var registry = []mutant{
-	// --- internal/model (8) ---
+	// --- internal/model (9) ---
 	{
 		ID:      "model-allowed-parent-epic",
 		File:    "internal/model/validate.go",
@@ -44,6 +125,14 @@ var registry = []mutant{
 		Test:    "TestMutKill_Model_ValidElementIDZero",
 		Find:    "return err == nil && n >= 1 && n <= 99999999",
 		Replace: "return err == nil && n <= 99999999",
+	},
+	{
+		ID:      "model-blob-digest-grammar",
+		File:    "internal/model/validate.go",
+		Package: "./internal/model",
+		Test:    "TestMutKill_Model_BlobDigestGrammar",
+		Find:    "sha256RE    = regexp.MustCompile(`^[0-9a-f]{64}$`)",
+		Replace: "sha256RE    = regexp.MustCompile(`^[0-9a-fA-F]{1,64}$`)",
 	},
 	{
 		ID:      "model-resource-name-whitespace",
@@ -94,7 +183,7 @@ var registry = []mutant{
 		Replace: "if false && (s.Counters == nil || s.Elements == nil) {",
 	},
 
-	// --- internal/domain (12) ---
+	// --- internal/domain (17) ---
 	{
 		ID:      "domain-cycle-rejected",
 		File:    "internal/domain/graph.go",
@@ -102,6 +191,14 @@ var registry = []mutant{
 		Test:    "TestMutKill_Domain_CycleRejected",
 		Find:    "if cycles := g.cycles(); len(cycles) > 0 {",
 		Replace: "if cycles := g.cycles(); false && len(cycles) > 0 {",
+	},
+	{
+		ID:      "domain-ancestry-blocked-edge",
+		File:    "internal/domain/graph.go",
+		Package: "./internal/domain",
+		Test:    "TestMutKill_Domain_AncestryBlockedEdge",
+		Find:    "if g.ancestor(id, blocker) || g.ancestor(blocker, id) {",
+		Replace: "if false && (g.ancestor(id, blocker) || g.ancestor(blocker, id)) {",
 	},
 	{
 		ID:      "domain-blocked-guard",
@@ -120,6 +217,14 @@ var registry = []mutant{
 		Replace: `if false && model.IsTerminal(el.Status) {` + "\n\t\t\t" + `return model.NewError(model.CodeDependencyConflict, "cannot claim a terminal element")`,
 	},
 	{
+		ID:      "domain-claim-blocked",
+		File:    "internal/domain/engine.go",
+		Package: "./internal/domain",
+		Test:    "TestMutKill_Domain_ClaimBlockedRefused",
+		Find:    "if newGraph(s).blocked(el) {",
+		Replace: "if false && newGraph(s).blocked(el) {",
+	},
+	{
 		ID:      "domain-claim-ownership",
 		File:    "internal/domain/engine.go",
 		Package: "./internal/domain",
@@ -136,12 +241,28 @@ var registry = []mutant{
 		Replace: `if false && model.IsTerminal(el.Status) {` + "\n\t\t\t" + `return model.NewError(model.CodeDependencyConflict, "cannot release a terminal element")`,
 	},
 	{
+		ID:      "domain-release-status",
+		File:    "internal/domain/engine.go",
+		Package: "./internal/domain",
+		Test:    "TestMutKill_Domain_ReleaseStatusRefused",
+		Find:    "if targetStatus != model.StatusOpen && targetStatus != model.StatusBlocked {",
+		Replace: "if false && targetStatus != model.StatusOpen && targetStatus != model.StatusBlocked {",
+	},
+	{
 		ID:      "domain-release-ownership",
 		File:    "internal/domain/engine.go",
 		Package: "./internal/domain",
 		Test:    "TestMutKill_Domain_ReleaseOwnership",
 		Find:    "if in.Assignee != \"\" && el.Assignee != in.Assignee {",
 		Replace: "if false && in.Assignee != \"\" && el.Assignee != in.Assignee {",
+	},
+	{
+		ID:      "domain-list-invalid-filter",
+		File:    "internal/domain/engine.go",
+		Package: "./internal/domain",
+		Test:    "TestMutKill_Domain_ListInvalidFilter",
+		Find:    "if f.Type != \"\" && !model.ValidType(f.Type) {",
+		Replace: "if false && f.Type != \"\" && !model.ValidType(f.Type) {",
 	},
 	{
 		ID:      "domain-delete-referenced",
@@ -156,8 +277,8 @@ var registry = []mutant{
 		File:    "internal/domain/graph.go",
 		Package: "./internal/domain",
 		Test:    "TestMutKill_Domain_ActivePlanExcludesCancelled",
-		Find:    "if !scope[id] || unschedulable[id] || (opts.Active && model.IsTerminal(el.Status)) {",
-		Replace: "if !scope[id] || unschedulable[id] || (opts.Active && el.Status == model.StatusDone) {",
+		Find:    "if !scope[id] || (opts.Active && model.IsTerminal(el.Status)) {",
+		Replace: "if !scope[id] || (opts.Active && el.Status == model.StatusDone) {",
 	},
 	{
 		ID:      "domain-reopen-done-blocker",
@@ -176,6 +297,14 @@ var registry = []mutant{
 		Replace: "if false && next.Project != s.Project {",
 	},
 	{
+		ID:      "domain-snapshot-required-collections",
+		File:    "internal/domain/resources.go",
+		Package: "./internal/domain",
+		Test:    "TestMutKill_Domain_SnapshotRequiredCollections",
+		Find:    "if snap.Counters == nil || snap.Elements == nil || snap.Blobs == nil {",
+		Replace: "if false && (snap.Counters == nil || snap.Elements == nil || snap.Blobs == nil) {",
+	},
+	{
 		ID:      "domain-snapshot-sha-mismatch",
 		File:    "internal/domain/resources.go",
 		Package: "./internal/domain",
@@ -192,7 +321,7 @@ var registry = []mutant{
 		Replace: "totalBlobBytes += int64(len(data))\n\t\t\t\tif false && totalBlobBytes > model.MaxSnapshotBlobsBytes {",
 	},
 
-	// --- internal/localfs (11) ---
+	// --- internal/localfs (14) ---
 	{
 		ID:      "localfs-cas-conflict",
 		File:    "internal/localfs/store.go",
@@ -200,6 +329,22 @@ var registry = []mutant{
 		Test:    "TestMutKill_LocalFS_CASConflict",
 		Find:    "if expected != nil && *expected != base {",
 		Replace: "if false && expected != nil && *expected != base {",
+	},
+	{
+		ID:      "localfs-open-missing-refusal",
+		File:    "internal/localfs/store.go",
+		Package: "./internal/localfs",
+		Test:    "TestMutKill_LocalFS_OpenMissingRefusal",
+		Find:    "if !create {\n\t\t\treturn model.NewError(model.CodeNotFound, \"board.json missing\")\n\t\t}",
+		Replace: "if false && !create {\n\t\t\treturn model.NewError(model.CodeNotFound, \"board.json missing\")\n\t\t}",
+	},
+	{
+		ID:      "localfs-init-exists-refusal",
+		File:    "internal/localfs/store.go",
+		Package: "./internal/localfs",
+		Test:    "TestMutKill_LocalFS_InitExistsRefusal",
+		Find:    "if !existing {\n\t\t\t\treturn model.NewError(model.CodeAlreadyExists, \"board already exists\")\n\t\t\t}",
+		Replace: "if false && !existing {\n\t\t\t\treturn model.NewError(model.CodeAlreadyExists, \"board already exists\")\n\t\t\t}",
 	},
 	{
 		ID:      "localfs-manifest-size-cap",
@@ -238,8 +383,8 @@ var registry = []mutant{
 		File:    "internal/localfs/store.go",
 		Package: "./internal/localfs",
 		Test:    "TestMutKill_LocalFS_CompletenessGateSkipsGC",
-		Find:    "verifiedRefs, blobEntries, err := b.verifyCompleteness(&s)\n\t\tif err != nil {",
-		Replace: "verifiedRefs, blobEntries, err := b.verifyCompleteness(&s)\n\t\t_ = err\n\t\tif false {",
+		Find:    "verifiedRefs, blobEntries, err := b.verifyCompleteness(context.Background(), &s)\n\t\tif err != nil {",
+		Replace: "verifiedRefs, blobEntries, err := b.verifyCompleteness(context.Background(), &s)\n\t\t_ = err\n\t\tif false {",
 	},
 	{
 		ID:      "localfs-gc-canonical-case",
@@ -281,8 +426,16 @@ var registry = []mutant{
 		Find:    "if isRemoteStore(path) {\n\t\treturn path\n\t}",
 		Replace: "if false && isRemoteStore(path) {\n\t\treturn path\n\t}",
 	},
+	{
+		ID:      "localfs-discover-malformed-config",
+		File:    "internal/localfs/discover.go",
+		Package: "./internal/localfs",
+		Test:    "TestMutKill_LocalFS_DiscoverMalformedConfig",
+		Find:    "if err := model.DecodeStrictJSONObject(data, &c, nil); err != nil {",
+		Replace: "if err := model.DecodeStrictJSONObject(data, &c, nil); false && err != nil {",
+	},
 
-	// --- internal/remote (8) ---
+	// --- internal/remote (10) ---
 	{
 		ID:      "remote-auth-gate",
 		File:    "internal/remote/server.go",
@@ -336,8 +489,8 @@ var registry = []mutant{
 		File:    "internal/remote/server.go",
 		Package: "./internal/remote",
 		Test:    "TestMutKill_Remote_MaxBytesLimit",
-		Find:    "if errors.As(err, &tooLarge) {",
-		Replace: "if false && errors.As(err, &tooLarge) {",
+		Find:    "reader := http.MaxBytesReader(w, r.Body, limit)",
+		Replace: "reader := http.MaxBytesReader(w, r.Body, limit+(1<<20))",
 	},
 	{
 		ID:      "remote-uint64-details",
@@ -347,8 +500,24 @@ var registry = []mutant{
 		Find:    "if num, ok := raw.(json.Number); ok {",
 		Replace: "if num, ok := raw.(json.Number); false && ok {",
 	},
+	{
+		ID:      "remote-client-attach-nil-reader",
+		File:    "internal/remote/client.go",
+		Package: "./internal/remote",
+		Test:    "TestMutKill_Remote_ClientAttachNilReader",
+		Find:    "if content == nil {\n\t\t\treturn model.Resource{}, 0, model.NewError(model.CodeInvalidResource, \"file content required\")\n\t\t}",
+		Replace: "if content == nil {\n\t\t\tcontent = bytes.NewReader(nil)\n\t\t}",
+	},
+	{
+		ID:      "remote-client-attach-unknown-kind",
+		File:    "internal/remote/client.go",
+		Package: "./internal/remote",
+		Test:    "TestMutKill_Remote_ClientAttachUnknownKind",
+		Find:    "default:\n\t\treturn model.Resource{}, 0, model.NewError(model.CodeInvalidResource, \"invalid resource kind\")",
+		Replace: "default:\n\t\treturn model.Resource{Name: in.Name, Kind: in.Kind}, 0, nil",
+	},
 
-	// --- cmd/agentic-board-server (3) ---
+	// --- cmd/agentic-board-server (4) ---
 	{
 		ID:      "servercli-empty-flag",
 		File:    "cmd/agentic-board-server/main.go",
@@ -356,6 +525,14 @@ var registry = []mutant{
 		Test:    "TestMutKill_ServerCLI_EmptyFlagRefusal",
 		Find:    `if name != "token" && trimmed == "" {`,
 		Replace: `if false && name != "token" && trimmed == "" {`,
+	},
+	{
+		ID:      "servercli-positional-refusal",
+		File:    "cmd/agentic-board-server/main.go",
+		Package: "./cmd/agentic-board-server",
+		Test:    "TestMutKill_ServerCLI_PositionalRefusal",
+		Find:    "if fs.NArg() > 0 {",
+		Replace: "if false && fs.NArg() > 0 {",
 	},
 	{
 		ID:      "servercli-symlink-project",
@@ -448,7 +625,7 @@ var registry = []mutant{
 		Replace: "if false && (bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw)) {",
 	},
 
-	// --- internal/cli (5) ---
+	// --- internal/cli (8) ---
 	{
 		ID:      "cli-triple-dash",
 		File:    "internal/cli/flags.go",
@@ -458,12 +635,36 @@ var registry = []mutant{
 		Replace: "\tcase strings.HasPrefix(key, \"--\"):\n\t\tname = strings.TrimLeft(key, \"-\")",
 	},
 	{
+		ID:      "cli-double-dash-literal",
+		File:    "internal/cli/flags.go",
+		Package: "./internal/cli",
+		Test:    "TestMutKill_CLI_DoubleDashLiteral",
+		Find:    `if !literal && arg == "--" {`,
+		Replace: `if false && !literal && arg == "--" {`,
+	},
+	{
 		ID:      "cli-empty-store",
 		File:    "internal/cli/cli.go",
 		Package: "./internal/cli",
 		Test:    "TestMutKill_CLI_EmptyStoreFlagRefusal",
 		Find:    `if p := s.global.valuePtr("store"); p != nil && strings.TrimSpace(*p) == "" {`,
 		Replace: `if p := s.global.valuePtr("store"); false && p != nil && strings.TrimSpace(*p) == "" {`,
+	},
+	{
+		ID:      "cli-empty-dir-refusal",
+		File:    "internal/cli/commands.go",
+		Package: "./internal/cli",
+		Test:    "TestMutKill_CLI_EmptyDirRefusal",
+		Find:    `if p := f.valuePtr("dir"); p != nil && strings.TrimSpace(*p) == "" {`,
+		Replace: `if p := f.valuePtr("dir"); false && p != nil && strings.TrimSpace(*p) == "" {`,
+	},
+	{
+		ID:      "cli-empty-note-refusal",
+		File:    "internal/cli/commands.go",
+		Package: "./internal/cli",
+		Test:    "TestMutKill_CLI_EmptyNoteRefusal",
+		Find:    "case \"note\":\n\t\tif strings.TrimSpace(s.args[1]) == \"\" {",
+		Replace: "case \"note\":\n\t\tif false && strings.TrimSpace(s.args[1]) == \"\" {",
 	},
 	{
 		ID:      "cli-ifmatch-strict",
@@ -499,10 +700,6 @@ func main() {
 }
 
 func run() error {
-	const minRequiredMutants = 50
-	if len(registry) < minRequiredMutants {
-		return fmt.Errorf("mutant registry has %d entries; minimum required is %d", len(registry), minRequiredMutants)
-	}
 	seenIDs := make(map[string]bool, len(registry))
 	for _, m := range registry {
 		if m.ID == "" || m.File == "" || m.Package == "" || m.Test == "" || m.Find == "" {
@@ -512,6 +709,12 @@ func run() error {
 			return fmt.Errorf("duplicate mutant ID: %s", m.ID)
 		}
 		seenIDs[m.ID] = true
+	}
+	// Independently verify every mandated CONF-001..004 inventory ID is registered.
+	for _, reqID := range requiredInventory {
+		if !seenIDs[reqID] {
+			return fmt.Errorf("missing required CONF inventory mutant ID: %s", reqID)
+		}
 	}
 
 	modRoot, err := os.Getwd()
@@ -546,7 +749,7 @@ func run() error {
 	}
 	defer os.RemoveAll(baseDir)
 
-	fmt.Printf("mutgate: running clean baseline tests for %d mutants (isolated workspace per mutant)...\n", len(registry))
+	fmt.Printf("mutgate: running clean baseline tests for %d mutants (required inventory %d, isolated workspace per mutant)...\n", len(registry), len(requiredInventory))
 	if out, err := runGo(baseDir, 120*time.Second, "test", "-mod=readonly", "-count=1", "./..."); err != nil {
 		return fmt.Errorf("clean baseline suite failed: %w\n%s", err, out)
 	}
@@ -603,11 +806,13 @@ func run() error {
 	wg.Wait()
 	close(results)
 
+	killedIDs := make(map[string]bool, len(registry))
 	killedCount := 0
 	var failures []outcome
 	for res := range results {
 		if res.killed {
 			killedCount++
+			killedIDs[res.m.ID] = true
 			fmt.Printf("  [KILL] %s (%s -> %s)\n", res.m.ID, res.m.File, res.m.Test)
 		} else {
 			failures = append(failures, res)
@@ -615,10 +820,17 @@ func run() error {
 		}
 	}
 
+	reqKilled := 0
+	for _, reqID := range requiredInventory {
+		if killedIDs[reqID] {
+			reqKilled++
+		}
+	}
 	total := len(registry)
 	pct := float64(killedCount) * 100.0 / float64(total)
+	fmt.Printf("mutgate required inventory: %d/%d covered & killed\n", reqKilled, len(requiredInventory))
 	fmt.Printf("mutgate summary: %d/%d mutants killed (%.1f%%), %d survived/errored\n", killedCount, total, pct, len(failures))
-	if len(failures) > 0 || killedCount != total {
+	if len(failures) > 0 || killedCount != total || reqKilled != len(requiredInventory) {
 		return fmt.Errorf("%d mutant(s) survived or errored; 100%% kill-rate required", len(failures))
 	}
 	return nil
