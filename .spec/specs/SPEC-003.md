@@ -2,6 +2,7 @@
 
 > **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_al3egijksdxrsmesbajq5zrsfe`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
+> **Supports:** [CONF-002](./CONF-002.md)
 
 # SPEC-003: DataProvider Interface & LocalFS Storage
 

@@ -1,5 +1,5 @@
 {
-  "board_seq": 94,
+  "board_seq": 96,
   "edges": [
     {
       "kind": "supports",
@@ -25,6 +25,11 @@
       "kind": "supports",
       "source": "SPEC-001",
       "target": "CONF-001"
+    },
+    {
+      "kind": "supports",
+      "source": "SPEC-003",
+      "target": "CONF-002"
     }
   ],
   "nodes": [
@@ -99,6 +104,18 @@
       "support_state": "supported",
       "title": "CONF-001: Domain & DAG Engine Executable Conformance Suite",
       "type": "conformance"
+    },
+    {
+      "depth": 2,
+      "entity_id": "ent_4oo3w5kic2qwd3javkv7dgkyam",
+      "file": "specs/CONF-002.md",
+      "key": "CONF-002",
+      "rev_id": "rev_m7kzzbcba3mq2hsk7l4rj2t77e",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "CONF-002: DataProvider & LocalFS Storage Executable Conformance Suite",
+      "type": "conformance"
     }
   ],
   "project_id": "proj_sengezwgd2gov3hi5bu5qx3d2e",
@@ -107,14 +124,14 @@
   "schema": "axiloom-spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 6
+      "accepted": 7
     },
     "by_type": {
       "axiom": 1,
-      "conformance": 1,
+      "conformance": 2,
       "spec": 4
     },
-    "support_edges": 5,
-    "total_nodes": 6
+    "support_edges": 6,
+    "total_nodes": 7
   }
 }

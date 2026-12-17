@@ -3,8 +3,8 @@
 > Generated directly from published Axiloom `knowledge` nodes (`accepted`, `superseded`, `deprecated`, `retired`). Do not hand-edit; refresh via `axiloom spec sync --commit`.
 
 - **Project:** `Agentic Board` (`proj_sengezwgd2gov3hi5bu5qx3d2e`)
-- **Board Sequence (`board_seq`):** `94`
-- **Published Nodes:** `6` (`5` epistemic edges)
+- **Board Sequence (`board_seq`):** `96`
+- **Published Nodes:** `7` (`6` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
 ## Table of Contents & Status
@@ -17,3 +17,4 @@
 | [SPEC-004](./specs/SPEC-004.md) | `spec` | `accepted` | `supported` | r1 (`rev_vc3oj63c5rslkddcfaef5phata`) | SPEC-004: Remote Wire Protocol & Server |
 | [SPEC-005](./specs/SPEC-005.md) | `spec` | `accepted` | `supported` | r1 (`rev_eju7cgeyw7zgltohpjxe6ildzu`) | SPEC-005: CLI & Haligward v8 Skill Contract |
 | [CONF-001](./specs/CONF-001.md) | `conformance` | `accepted` | `supported` | r2 (`rev_u3hueb77pyplvhc7zugzgbakhu`) | CONF-001: Domain & DAG Engine Executable Conformance Suite |
+| [CONF-002](./specs/CONF-002.md) | `conformance` | `accepted` | `supported` | r1 (`rev_m7kzzbcba3mq2hsk7l4rj2t77e`) | CONF-002: DataProvider & LocalFS Storage Executable Conformance Suite |
