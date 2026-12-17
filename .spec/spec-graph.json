@@ -1,5 +1,5 @@
 {
-  "board_seq": 189,
+  "board_seq": 191,
   "edges": [
     {
       "kind": "supports",
@@ -120,10 +120,10 @@
       "entity_id": "ent_4oo3w5kic2qwd3javkv7dgkyam",
       "file": "specs/CONF-002.md",
       "key": "CONF-002",
-      "rev_id": "rev_7dezkklupftrm6wzqfl7mphqba",
-      "rev_no": 3,
+      "rev_id": "rev_tfs5yqfk6gfurvncitj3ghhtzm",
+      "rev_no": 4,
       "state": "accepted",
-      "support_state": "unsupported",
+      "support_state": "supported",
       "title": "CONF-002: DataProvider & LocalFS Storage Executable Conformance Suite",
       "type": "conformance"
     },
