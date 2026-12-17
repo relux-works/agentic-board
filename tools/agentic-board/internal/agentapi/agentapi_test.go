@@ -1,0 +1,580 @@
+package agentapi_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/relux-works/agentic-board/internal/agentapi"
+	"github.com/relux-works/agentic-board/internal/localfs"
+	"github.com/relux-works/agentic-board/internal/model"
+	"github.com/relux-works/skill-agent-facing-api/agentquery"
+)
+
+func seedDeterministicBoard(t *testing.T) *localfs.Store {
+	t.Helper()
+	ctx := context.Background()
+	store, err := localfs.Init(filepath.Join(t.TempDir(), ".agentic-board"), "demo")
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	noteContent := []byte("Line one about CAS\nLine two with \x1b[31mRED\x1b[0m and \u0085 C1\nLine three about <HTML> & stuff\n")
+	sum := sha256.Sum256(noteContent)
+	shaHex := hex.EncodeToString(sum[:])
+
+	snap := model.Snapshot{
+		Project:       "demo",
+		SchemaVersion: model.SchemaVersion,
+		Revision:      5,
+		Counters:      map[string]uint64{model.TypeEpic: 1, model.TypeTask: 2},
+		Elements: []model.Element{
+			{
+				ID: "EPIC-001", Type: model.TypeEpic, Title: "Core <Platform> & Auth",
+				Status: model.StatusOpen, Priority: model.PriorityHigh, Repo: "backend",
+				CreatedAt: t0, UpdatedAt: t0,
+			},
+			{
+				ID: "TASK-001", Type: model.TypeTask, Title: "Build API",
+				Description: "Handles \x1b[32mgreen\x1b[0m & <tags>",
+				Status:      model.StatusOpen, Priority: model.PriorityCritical,
+				ParentID: "EPIC-001", Repo: "backend", Assignee: "alice",
+				Labels: []string{"api", "p0"},
+				Notes: []model.Note{
+					{ID: "N-1", Author: "lead", Text: "Watch \x1b[31mESC\x1b[0m in CAS path", CreatedAt: t0},
+				},
+				Resources: []model.Resource{
+					{
+						Name: "notes.txt", Kind: model.ResourceKindFile,
+						SHA256: shaHex, Size: int64(len(noteContent)),
+						Description: "Spec notes", CreatedAt: t0,
+					},
+				},
+				CreatedAt: t0, UpdatedAt: t0,
+			},
+			{
+				ID: "TASK-002", Type: model.TypeTask, Title: "Build UI",
+				Status: model.StatusOpen, Priority: model.PriorityLow,
+				ParentID: "EPIC-001", Repo: "frontend",
+				BlockedBy: []string{"TASK-001"},
+				CreatedAt: t0, UpdatedAt: t0,
+			},
+		},
+		Blobs: map[string][]byte{
+			"TASK-001/notes.txt": noteContent,
+		},
+	}
+	if _, err := store.Import(ctx, snap, nil); err != nil {
+		t.Fatalf("Import seed: %v", err)
+	}
+	return store
+}
+
+func TestQuerySchemaGuideFiltersSortBatchAndTypedErrors(t *testing.T) {
+	ctx := context.Background()
+	store := seedDeterministicBoard(t)
+	eng := agentapi.New(store)
+
+	// 1. schema() includes operations, fields, presets, filterable/sortable, mutations, and lightweight guides TOC.
+	out, err := eng.Query(ctx, `schema()`, agentquery.HumanReadable)
+	if err != nil {
+		t.Fatalf("schema(): %v", err)
+	}
+	var sch map[string]any
+	if err := json.Unmarshal(out, &sch); err != nil {
+		t.Fatalf("unmarshal schema: %v", err)
+	}
+	if _, ok := sch["guides"]; !ok {
+		t.Fatalf("schema() missing guides TOC")
+	}
+	if _, ok := sch["mutationMetadata"]; !ok {
+		t.Fatalf("schema() missing mutationMetadata")
+	}
+
+	// 2. guide() and guide(topic="worktree-workflow") succeed; unknown topic returns typed NOT_FOUND (exit 4).
+	gAll, err := eng.Query(ctx, `guide()`, agentquery.HumanReadable)
+	if err != nil || !strings.Contains(string(gAll), "worktree-workflow") {
+		t.Fatalf("guide() failed: err=%v out=%s", err, gAll)
+	}
+	gOne, err := eng.Query(ctx, `guide(topic="worktree-workflow")`, agentquery.HumanReadable)
+	if err != nil || !strings.Contains(string(gOne), "worker-task-lifecycle") {
+		t.Fatalf("guide(topic) failed: err=%v out=%s", err, gOne)
+	}
+	gMiss, err := eng.Query(ctx, `guide(topic="missing")`, agentquery.HumanReadable)
+	if !errors.Is(err, model.ErrNotFound) || model.ExitCode(err) != 4 {
+		t.Fatalf("guide(missing) err=%v (exit %d), want ErrNotFound exit 4", err, model.ExitCode(err))
+	}
+	if !strings.Contains(string(gMiss), `"available_topics"`) || !strings.Contains(string(gMiss), `"NOT_FOUND"`) {
+		t.Fatalf("guide(missing) lost typed error/details: %s", gMiss)
+	}
+
+	// 3. Domain-equivalent filtering: exact case-sensitive repo & assignee, case-insensitive parent_id.
+	outRepoMatch, err := eng.Query(ctx, `list(repo=backend, assignee=alice) { id repo assignee }`, agentquery.HumanReadable)
+	if err != nil || !strings.Contains(string(outRepoMatch), "TASK-001") {
+		t.Fatalf("exact repo/assignee failed: err=%v out=%s", err, outRepoMatch)
+	}
+	outRepoCase, err := eng.Query(ctx, `list(repo=Backend) { id }`, agentquery.HumanReadable)
+	if err != nil || string(outRepoCase) != "[]" {
+		t.Fatalf("repo=Backend MUST be exact match (empty), got err=%v out=%s", err, outRepoCase)
+	}
+	outParentCI, err := eng.Query(ctx, `list(parent_id=epic-001, sort_priority=asc) { id priority }`, agentquery.HumanReadable)
+	if err != nil {
+		t.Fatalf("parent_id case-insensitive failed: %v", err)
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal(outParentCI, &rows); err != nil || len(rows) != 2 || rows[0]["id"] != "TASK-001" || rows[1]["id"] != "TASK-002" {
+		t.Fatalf("sort_priority=asc ordering wrong: %s", outParentCI)
+	}
+
+	// 4. HTML escaping disabled (<, >, & preserved literally in JSON).
+	outHTML, err := eng.Query(ctx, `get(EPIC-001) { id title }`, agentquery.HumanReadable)
+	if err != nil || !strings.Contains(string(outHTML), "Core <Platform> & Auth") {
+		t.Fatalf("HTML escaping not disabled in JSON: %s", outHTML)
+	}
+
+	// 5. Compact output neutralizes raw ESC and C1 control bytes.
+	outCompact, err := eng.Query(ctx, `get(TASK-001) { id description }`, agentquery.LLMReadable)
+	if err != nil {
+		t.Fatalf("compact get: %v", err)
+	}
+	if bytes.Contains(outCompact, []byte{0x1b}) {
+		t.Fatalf("compact output leaked raw ESC: %q", outCompact)
+	}
+
+	// 6. Batch query with mixed error precedence (exit 4 not_found beats exit 2 validation).
+	batchOut, batchErr := eng.Query(ctx, `list(bogus=1); get(TASK-999)`, agentquery.HumanReadable)
+	if model.ExitCode(batchErr) != 4 {
+		t.Fatalf("mixed batch precedence exit = %d (%v), want 4", model.ExitCode(batchErr), batchErr)
+	}
+	if !strings.Contains(string(batchOut), "not_found") || !strings.Contains(string(batchOut), "VALIDATION_ERROR") {
+		t.Fatalf("batch output missing typed error objects: %s", batchOut)
+	}
+}
+
+func TestMutationBatchCASFailStopDryRunConfirmAndAllowedValues(t *testing.T) {
+	ctx := context.Background()
+	store := seedDeterministicBoard(t)
+	eng := agentapi.New(store)
+
+	// 1. Layer-1 enum validation returns INVALID_VALUE with allowed_values and hint (exit 2).
+	out, err := eng.Mutate(ctx, `create(type=bogus, title="X")`, agentapi.MutateOptions{Mode: agentquery.HumanReadable})
+	if model.ExitCode(err) != 2 {
+		t.Fatalf("invalid enum exit = %d, want 2", model.ExitCode(err))
+	}
+	var res agentapi.MutationOutcome
+	if uerr := json.Unmarshal(out, &res); uerr != nil || res.Ok || len(res.Errors) == 0 ||
+		res.Errors[0].Code != agentquery.ErrInvalidValue || len(res.Errors[0].AllowedValues) != 4 || res.Errors[0].Hint == "" {
+		t.Fatalf("expected INVALID_VALUE + allowed_values + hint, got %s", out)
+	}
+
+	// 2. Inline dry_run and duplicate keys refused pre-execution with 0 mutations.
+	infoBefore, _ := store.Info(ctx)
+	for _, bad := range []string{
+		`delete(TASK-001, dry_run=false)`,
+		`create(type=task, type=bug, title="dup")`,
+	} {
+		if _, err := eng.Mutate(ctx, bad, agentapi.MutateOptions{DryRun: true}); model.ExitCode(err) != 2 {
+			t.Fatalf("%q exit = %d, want 2", bad, model.ExitCode(err))
+		}
+	}
+	infoAfter, _ := store.Info(ctx)
+	if infoAfter.Revision != infoBefore.Revision {
+		t.Fatalf("revision changed after refused inline dry_run/duplicate key")
+	}
+
+	// 3. Destructive AST anti-vacuity: valid batch with quoted semicolon + delete/remove_resource without --confirm -> exit 2, 0 mutations.
+	for _, expr := range []string{
+		`create(type=task, title="A;B"); delete(TASK-002)`,
+		`create(type=task, title="A;B"); remove_resource(TASK-001, name="notes.txt")`,
+	} {
+		_, err := eng.Mutate(ctx, expr, agentapi.MutateOptions{Confirm: false, DryRun: false})
+		if model.ExitCode(err) != 2 || !strings.Contains(err.Error(), "--confirm") {
+			t.Fatalf("unconfirmed destructive %q got err=%v, want --confirm refusal exit 2", expr, err)
+		}
+	}
+	infoAfter, _ = store.Info(ctx)
+	if infoAfter.Revision != infoBefore.Revision {
+		t.Fatalf("unconfirmed destructive batch mutated board: rev %d -> %d", infoBefore.Revision, infoAfter.Revision)
+	}
+
+	// 4. --dry-run checks CAS & target existence with zero mutations.
+	stale := infoBefore.Revision + 99
+	if _, err := eng.Mutate(ctx, `delete(TASK-002)`, agentapi.MutateOptions{DryRun: true, Expected: &stale}); !errors.Is(err, model.ErrRevisionConflict) {
+		t.Fatalf("dry-run stale CAS = %v, want ErrRevisionConflict", err)
+	}
+	cur := infoBefore.Revision
+	dryOut, err := eng.Mutate(ctx, `delete(TASK-002)`, agentapi.MutateOptions{DryRun: true, Expected: &cur})
+	if err != nil || !strings.Contains(string(dryOut), `"dry_run":true`) {
+		t.Fatalf("dry-run delete failed: err=%v out=%s", err, dryOut)
+	}
+	infoAfter, _ = store.Info(ctx)
+	if infoAfter.Revision != infoBefore.Revision {
+		t.Fatalf("dry-run mutated board")
+	}
+
+	// 5. Fail-stop CAS batch: statement 1 fails (missing TASK-999), statement 2 MUST be SKIPPED (zero mutations!).
+	failOut, failErr := eng.Mutate(ctx, `update(TASK-999, title="X"); create(type=task, title="ShouldSkip")`, agentapi.MutateOptions{
+		Mode:     agentquery.HumanReadable,
+		Expected: &cur,
+	})
+	if !errors.Is(failErr, model.ErrNotFound) || model.ExitCode(failErr) != 4 {
+		t.Fatalf("fail-stop batch err = %v, want ErrNotFound exit 4", failErr)
+	}
+	var outcomes []agentapi.MutationOutcome
+	if err := json.Unmarshal(failOut, &outcomes); err != nil || len(outcomes) != 2 ||
+		outcomes[0].Ok || outcomes[1].Ok || len(outcomes[1].Errors) == 0 || outcomes[1].Errors[0].Code != "SKIPPED" {
+		t.Fatalf("expected stmt 2 SKIPPED, got %s", failOut)
+	}
+	infoAfter, _ = store.Info(ctx)
+	if infoAfter.Revision != cur {
+		t.Fatalf("failed batch still mutated board: rev %d -> %d", cur, infoAfter.Revision)
+	}
+
+	// 6. Valid batched CAS chaining: rev N -> N+1 -> N+2 with quoted semicolon intact.
+	okOut, okErr := eng.Mutate(ctx, `create(type=task, title="A;B"); create(type=task, title="C")`, agentapi.MutateOptions{
+		Mode:     agentquery.HumanReadable,
+		Expected: &cur,
+	})
+	if okErr != nil {
+		t.Fatalf("chained CAS batch failed: %v out=%s", okErr, okOut)
+	}
+	infoAfter, _ = store.Info(ctx)
+	if infoAfter.Revision != cur+2 {
+		t.Fatalf("chained CAS rev = %d, want %d", infoAfter.Revision, cur+2)
+	}
+
+	// 7. Confirmed destructive delete & remove_resource succeed (anti-vacuity positive counterparts).
+	if _, err := eng.Mutate(ctx, `delete(TASK-002); remove_resource(TASK-001, name="notes.txt")`, agentapi.MutateOptions{Confirm: true}); err != nil {
+		t.Fatalf("confirmed destructive batch failed: %v", err)
+	}
+}
+
+type countingReader struct {
+	r     io.Reader
+	total *atomic.Int64
+	closed atomic.Bool
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.total.Add(int64(n))
+	return n, err
+}
+
+func (c *countingReader) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+// grepFixtureProvider lets us test instrumented reader caps, concurrent
+// oversized/same-size replacement, invalid UTF-8, NUL binary, and non-matching glob zero fetches.
+type grepFixtureProvider struct {
+	model.DataProvider
+	listRev       model.Revision
+	elements      []model.Element
+	readCalls     atomic.Int64
+	bytesConsumed atomic.Int64
+	readFn        func(id, name string) (model.Resource, io.ReadCloser, model.Revision, error)
+}
+
+func (p *grepFixtureProvider) List(context.Context, model.ListFilter) ([]model.Element, model.Revision, error) {
+	return p.elements, p.listRev, nil
+}
+
+func (p *grepFixtureProvider) ReadResource(_ context.Context, id, name string) (model.Resource, io.ReadCloser, model.Revision, error) {
+	p.readCalls.Add(1)
+	res, rc, rev, err := p.readFn(id, name)
+	if rc != nil {
+		return res, &countingReader{r: rc, total: &p.bytesConsumed}, rev, err
+	}
+	return res, nil, rev, err
+}
+
+func shaHexOf(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+func TestGrepCapsSnapshotConsistencyBinarySkipAndSanitization(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Pre-open validation rejects empty, >1024 B pattern, invalid regex, invalid glob, negative -C.
+	for _, tc := range []struct {
+		pat  string
+		opts agentquery.SearchOptions
+	}{
+		{"", agentquery.SearchOptions{}},
+		{strings.Repeat("a", agentapi.MaxGrepPatternBytes+1), agentquery.SearchOptions{}},
+		{"[unclosed", agentquery.SearchOptions{}},
+		{"ok", agentquery.SearchOptions{FileGlob: "["}},
+		{"ok", agentquery.SearchOptions{ContextLines: -1}},
+	} {
+		if _, err := agentapi.ValidateSearchInput(tc.pat, tc.opts); !errors.Is(err, model.ErrInvalidRequest) {
+			t.Fatalf("ValidateSearchInput(%q, %+v) = %v, want ErrInvalidRequest", tc.pat, tc.opts, err)
+		}
+	}
+
+	// 2. Exact 256 KiB matched vs 256 KiB + 1 skipped, invalid UTF-8 without NUL skipped, NUL binary skipped,
+	//    concurrent oversized replacement skipped, same-size revision-mismatch (N -> N+1) skipped,
+	//    nonmatching --file triggers 0 ReadResource calls, and compact output neutralizes raw ESC/C1.
+	exact256K := append(bytes.Repeat([]byte("a"), int(agentapi.MaxGrepFileBytes)-7), []byte("NEEDLE\n")...)
+	over256K := append(bytes.Repeat([]byte("a"), int(agentapi.MaxGrepFileBytes)), []byte("NEEDLE")...)
+	invalidUTF8 := []byte("NEEDLE \xff\xfe invalid utf8 no nul\n")
+	nulBinary := []byte("NEEDLE \x00 binary\n")
+	escText := []byte("NEEDLE \x1b[31mRED\x1b[0m \u0085 end\n")
+	origSameSize := []byte("ORIG_CONTENT_1234")
+	replacedSameSize := []byte("NEEDLE_REPLACED_1") // exact same length!
+
+	blobs := map[string][]byte{
+		"exact.txt":    exact256K,
+		"over.txt":     over256K,
+		"badutf8.txt":  invalidUTF8,
+		"nulbin.txt":   nulBinary,
+		"esc.txt":      escText,
+		"samesize.txt": origSameSize,
+		"overswap.txt": []byte("small"),
+	}
+	var resources []model.Resource
+	for name, b := range blobs {
+		resources = append(resources, model.Resource{
+			Name: name, Kind: model.ResourceKindFile, SHA256: shaHexOf(b), Size: int64(len(b)),
+		})
+	}
+	fp := &grepFixtureProvider{
+		listRev: 10,
+		elements: []model.Element{
+			{ID: "TASK-001", Type: model.TypeTask, Title: "T", Status: model.StatusOpen, Priority: model.PriorityMedium, Resources: resources},
+		},
+	}
+	fp.readFn = func(id, name string) (model.Resource, io.ReadCloser, model.Revision, error) {
+		switch name {
+		case "samesize.txt":
+			// Concurrent same-size replacement at rev N+1!
+			return model.Resource{Name: name, Kind: model.ResourceKindFile, SHA256: shaHexOf(replacedSameSize), Size: int64(len(replacedSameSize))},
+				io.NopCloser(bytes.NewReader(replacedSameSize)), 11, nil
+		case "overswap.txt":
+			// Concurrent oversized replacement (16 MiB) at same rev!
+			big := bytes.Repeat([]byte("NEEDLE\n"), 50000)
+			return model.Resource{Name: name, Kind: model.ResourceKindFile, SHA256: shaHexOf(blobs[name]), Size: int64(len(big))},
+				io.NopCloser(bytes.NewReader(big)), 10, nil
+		default:
+			b := blobs[name]
+			return model.Resource{Name: name, Kind: model.ResourceKindFile, SHA256: shaHexOf(b), Size: int64(len(b))},
+				io.NopCloser(bytes.NewReader(b)), 10, nil
+		}
+	}
+
+	eng := agentapi.New(fp)
+
+	// Non-matching --file glob MUST trigger 0 ReadResource calls.
+	if _, err := eng.Grep(ctx, "NEEDLE", agentquery.SearchOptions{FileGlob: "*.nomatch"}, agentquery.HumanReadable); err != nil {
+		t.Fatalf("non-matching glob grep: %v", err)
+	}
+	if fp.readCalls.Load() != 0 {
+		t.Fatalf("non-matching glob still called ReadResource %d times, want 0", fp.readCalls.Load())
+	}
+
+	// Full grep across resources: only exact.txt and esc.txt should match!
+	compactOut, err := eng.Grep(ctx, "NEEDLE", agentquery.SearchOptions{}, agentquery.LLMReadable)
+	if err != nil {
+		t.Fatalf("grep compact: %v", err)
+	}
+	outStr := string(compactOut)
+	if !strings.Contains(outStr, "exact.txt") || !strings.Contains(outStr, "esc.txt") {
+		t.Fatalf("expected exact.txt and esc.txt matches, got:\n%s", outStr)
+	}
+	for _, forbidden := range []string{"over.txt", "badutf8.txt", "nulbin.txt", "samesize.txt", "overswap.txt"} {
+		if strings.Contains(outStr, forbidden) {
+			t.Fatalf("forbidden resource %s appeared in grep output:\n%s", forbidden, outStr)
+		}
+	}
+	if bytes.Contains(compactOut, []byte{0x1b}) || strings.ContainsRune(outStr, '\u0085') {
+		t.Fatalf("compact grep output leaked raw ESC or C1 control: %q", compactOut)
+	}
+
+	// 3. Hard 4 MiB aggregate budget test with instrumented reader (including binary byte charging):
+	// 16 x 256 KiB = exactly 4 MiB (15 binary + 1 text = 4 MiB), then 1 more 2-byte text file MUST NOT be read!
+	binChunk := append([]byte{0x00}, bytes.Repeat([]byte("b"), int(agentapi.MaxGrepFileBytes)-1)...)
+	txtChunk := append(bytes.Repeat([]byte("t"), int(agentapi.MaxGrepFileBytes)-8), []byte("HIT4MIB\n")...)
+	extra2B := []byte("HI")
+	var capRes []model.Resource
+	capBlobs := map[string][]byte{}
+	for i := range 15 {
+		name := "0" + string(rune('a'+i)) + "_bin.dat"
+		capBlobs[name] = binChunk
+		capRes = append(capRes, model.Resource{Name: name, Kind: model.ResourceKindFile, SHA256: shaHexOf(binChunk), Size: int64(len(binChunk))})
+	}
+	// 16th file: 256 KiB - 1 byte so cumulative is 4 MiB - 1 byte!
+	almostFull := txtChunk[:len(txtChunk)-1]
+	capBlobs["16_hit.txt"] = almostFull
+	capRes = append(capRes, model.Resource{Name: "16_hit.txt", Kind: model.ResourceKindFile, SHA256: shaHexOf(almostFull), Size: int64(len(almostFull))})
+	// 17th file: 2 bytes — exceeds remaining 1 byte, MUST be skipped before reading!
+	capBlobs["17_over.txt"] = extra2B
+	capRes = append(capRes, model.Resource{Name: "17_over.txt", Kind: model.ResourceKindFile, SHA256: shaHexOf(extra2B), Size: int64(len(extra2B))})
+
+	fpCap := &grepFixtureProvider{
+		listRev: 1,
+		elements: []model.Element{
+			{ID: "TASK-001", Type: model.TypeTask, Title: "Cap", Status: model.StatusOpen, Priority: model.PriorityMedium, Resources: capRes},
+		},
+	}
+	fpCap.readFn = func(id, name string) (model.Resource, io.ReadCloser, model.Revision, error) {
+		b := capBlobs[name]
+		return model.Resource{Name: name, Kind: model.ResourceKindFile, SHA256: shaHexOf(b), Size: int64(len(b))},
+			io.NopCloser(bytes.NewReader(b)), 1, nil
+	}
+	capOut, err := agentapi.New(fpCap).Grep(ctx, "HI", agentquery.SearchOptions{}, agentquery.HumanReadable)
+	if err != nil {
+		t.Fatalf("cap grep: %v", err)
+	}
+	if fpCap.bytesConsumed.Load() > agentapi.MaxGrepTotalBlobBytes {
+		t.Fatalf("aggregate grep bytes consumed %d > hard cap %d", fpCap.bytesConsumed.Load(), agentapi.MaxGrepTotalBlobBytes)
+	}
+	if !strings.Contains(string(capOut), "16_hit.txt") || strings.Contains(string(capOut), "17_over.txt") {
+		t.Fatalf("4 MiB boundary mismatch: %s", capOut)
+	}
+}
+
+func FuzzAgentQueryDSL(f *testing.F) {
+	f.Add(`schema()`, `create(type=task, title="x")`, `NEEDLE`, `*.md`)
+	f.Add(`list(); create(type=task, title="x")`, `create(type=task, title="a;b"); delete(TASK-001)`, `[bad`, `[bad`)
+	f.Add(`get(TASK-001) { overview }`, `delete(TASK-001, dry_run=false)`, ``, ``)
+	eng := agentapi.New(nil)
+	f.Fuzz(func(t *testing.T, q, m, pat, glob string) {
+		if ast, err := eng.ValidateQuery(q); err == nil {
+			for _, st := range ast.Statements {
+				if st.Operation == "delete" || st.Operation == "create" || st.Operation == "remove_resource" {
+					t.Fatalf("ValidateQuery admitted mutation %q from %q", st.Operation, q)
+				}
+			}
+		}
+		_, _ = eng.ValidateMutation(m, agentapi.MutateOptions{})
+		_, _ = agentapi.ValidateSearchInput(pat, agentquery.SearchOptions{FileGlob: glob})
+	})
+}
+
+// --- Targeted Mutation Gate Tests (CONF-004 V4) ---
+
+func TestMutKill_AgentAPI_QueryReadOnlyWholeBatch(t *testing.T) {
+	eng := agentapi.New(nil)
+	if _, err := eng.ValidateQuery(`list(); create(type=task, title="A")`); !errors.Is(err, model.ErrInvalidRequest) {
+		t.Fatalf("MUTATION_KILL:agentapi-q-readonly accepted mutation in batch: %v", err)
+	}
+}
+
+func TestMutKill_AgentAPI_MutateWriteOnlyWholeBatch(t *testing.T) {
+	eng := agentapi.New(nil)
+	if _, err := eng.ValidateMutation(`create(type=task, title="A"); list()`, agentapi.MutateOptions{}); !errors.Is(err, model.ErrInvalidRequest) {
+		t.Fatalf("MUTATION_KILL:agentapi-m-writeonly accepted read op in batch: %v", err)
+	}
+}
+
+func TestMutKill_AgentAPI_DestructiveConfirmGuard(t *testing.T) {
+	eng := agentapi.New(nil)
+	if _, err := eng.ValidateMutation(`create(type=task, title="A;B"); delete(TASK-001)`, agentapi.MutateOptions{Confirm: false, DryRun: false}); !errors.Is(err, model.ErrInvalidRequest) {
+		t.Fatalf("MUTATION_KILL:agentapi-destructive-confirm allowed unconfirmed delete: %v", err)
+	}
+}
+
+func TestMutKill_AgentAPI_ReservedDryRunAndDupKeys(t *testing.T) {
+	eng := agentapi.New(nil)
+	if _, err := eng.ValidateMutation(`delete(TASK-001, dry_run=false)`, agentapi.MutateOptions{DryRun: true}); !errors.Is(err, model.ErrInvalidRequest) {
+		t.Fatalf("MUTATION_KILL:agentapi-reserved-dryrun accepted inline dry_run: %v", err)
+	}
+	if _, err := eng.ValidateMutation(`create(type=task, type=bug, title="X")`, agentapi.MutateOptions{}); !errors.Is(err, model.ErrInvalidRequest) {
+		t.Fatalf("MUTATION_KILL:agentapi-reserved-dryrun accepted duplicate key: %v", err)
+	}
+}
+
+func TestMutKill_AgentAPI_BatchCASAdvancement(t *testing.T) {
+	ctx := context.Background()
+	store := seedDeterministicBoard(t)
+	info, _ := store.Info(ctx)
+	rev := info.Revision
+	if _, err := agentapi.New(store).Mutate(ctx, `create(type=task, title="A"); create(type=task, title="B")`, agentapi.MutateOptions{Expected: &rev}); err != nil {
+		t.Fatalf("MUTATION_KILL:agentapi-batch-cas-advance batched --if-match failed: %v", err)
+	}
+}
+
+func TestMutKill_AgentAPI_GrepFileSizeCap(t *testing.T) {
+	const limit int64 = 256 << 10
+	over := append(bytes.Repeat([]byte("a"), int(limit)), []byte("HIT")...)
+	fp := &grepFixtureProvider{
+		listRev: 1,
+		elements: []model.Element{{
+			ID: "TASK-001", Type: model.TypeTask, Title: "T", Status: model.StatusOpen, Priority: model.PriorityMedium,
+			Resources: []model.Resource{{Name: "big.txt", Kind: model.ResourceKindFile, SHA256: shaHexOf(over), Size: int64(len(over))}},
+		}},
+		readFn: func(string, string) (model.Resource, io.ReadCloser, model.Revision, error) {
+			return model.Resource{Name: "big.txt", Kind: model.ResourceKindFile, SHA256: shaHexOf(over), Size: int64(len(over))},
+				io.NopCloser(bytes.NewReader(over)), 1, nil
+		},
+	}
+	out, err := agentapi.New(fp).Grep(context.Background(), "HIT", agentquery.SearchOptions{}, agentquery.HumanReadable)
+	if err != nil || strings.Contains(string(out), "big.txt") {
+		t.Fatalf("MUTATION_KILL:agentapi-grep-file-cap >256KiB file was not skipped: err=%v out=%s", err, out)
+	}
+}
+
+func TestMutKill_AgentAPI_GrepAggregateCap(t *testing.T) {
+	const fileCap int64 = 256 << 10
+	const totalCap int64 = 4 << 20
+	chunk := append(bytes.Repeat([]byte("x"), int(fileCap)-4), []byte("HIT\n")...)
+	var res []model.Resource
+	for i := range 17 {
+		name := string(rune('a'+i)) + ".txt"
+		res = append(res, model.Resource{Name: name, Kind: model.ResourceKindFile, SHA256: shaHexOf(chunk), Size: int64(len(chunk))})
+	}
+	fp := &grepFixtureProvider{
+		listRev: 1,
+		elements: []model.Element{{
+			ID: "TASK-001", Type: model.TypeTask, Title: "T", Status: model.StatusOpen, Priority: model.PriorityMedium, Resources: res,
+		}},
+		readFn: func(_, name string) (model.Resource, io.ReadCloser, model.Revision, error) {
+			return model.Resource{Name: name, Kind: model.ResourceKindFile, SHA256: shaHexOf(chunk), Size: int64(len(chunk))},
+				io.NopCloser(bytes.NewReader(chunk)), 1, nil
+		},
+	}
+	out, err := agentapi.New(fp).Grep(context.Background(), "HIT", agentquery.SearchOptions{}, agentquery.HumanReadable)
+	if err != nil || fp.bytesConsumed.Load() > totalCap || strings.Contains(string(out), "q.txt") {
+		t.Fatalf("MUTATION_KILL:agentapi-grep-total-cap 4MiB cap breached: bytes=%d err=%v", fp.bytesConsumed.Load(), err)
+	}
+}
+
+func TestMutKill_AgentAPI_GrepBinaryAndUTF8Skip(t *testing.T) {
+	bin := []byte("HIT \x00 binary")
+	badUTF8 := []byte("HIT \xff\xfe invalid")
+	fp := &grepFixtureProvider{
+		listRev: 1,
+		elements: []model.Element{{
+			ID: "TASK-001", Type: model.TypeTask, Title: "T", Status: model.StatusOpen, Priority: model.PriorityMedium,
+			Resources: []model.Resource{
+				{Name: "a.bin", Kind: model.ResourceKindFile, SHA256: shaHexOf(bin), Size: int64(len(bin))},
+				{Name: "b.txt", Kind: model.ResourceKindFile, SHA256: shaHexOf(badUTF8), Size: int64(len(badUTF8))},
+			},
+		}},
+		readFn: func(_, name string) (model.Resource, io.ReadCloser, model.Revision, error) {
+			b := bin
+			if name == "b.txt" {
+				b = badUTF8
+			}
+			return model.Resource{Name: name, Kind: model.ResourceKindFile, SHA256: shaHexOf(b), Size: int64(len(b))},
+				io.NopCloser(bytes.NewReader(b)), 1, nil
+		},
+	}
+	out, err := agentapi.New(fp).Grep(context.Background(), "HIT", agentquery.SearchOptions{}, agentquery.HumanReadable)
+	if err != nil || strings.Contains(string(out), "a.bin") || strings.Contains(string(out), "b.txt") {
+		t.Fatalf("MUTATION_KILL:agentapi-grep-binary-skip binary/invalid-UTF8 matched: err=%v out=%s", err, out)
+	}
+}

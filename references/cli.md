@@ -7,20 +7,21 @@ text that begins with a dash. Quote multiword titles, notes, and descriptions.
 
 | Setting | Resolution |
 | --- | --- |
-| Store | `--store`, then `SWARMA_BOARD_STORE`, then auto-discovery |
-| Project | `--project`, then `SWARMA_BOARD_PROJECT`, then the discovered project |
-| Token | `--token`, then `SWARMA_BOARD_TOKEN` |
-| Note author | `--author`, then `SWARMA_BOARD_AUTHOR`, then `USER` |
+| Store | `--store`, then `AGENTIC_BOARD_STORE`, then auto-discovery |
+| Project | `--project`, then `AGENTIC_BOARD_PROJECT`, then the discovered project |
+| Token | `--token`, then `AGENTIC_BOARD_TOKEN` |
+| Note author | `--author`, then `AGENTIC_BOARD_AUTHOR`, then `USER` |
 
-A directory store uses local files. An `http://`, `https://`, or `unix://`
-store connects to `swarma-board-server`. For auto-discovery, the CLI checks
-parent directories for `.swarma-board.json` or an initialized `.swarma-board/`.
-In a linked Git worktree it can also search from the common repository. A
-config can specify `{"store":"unix:///tmp/board.sock","project":"product"}`.
-Relative store paths in a config are relative to that config's directory.
-Confirm the resolved target with `info`.
+A directory store uses local files (`.agentic-board/`). An `http://`, `https://`,
+or `unix://` store connects to `agentic-board-server`. For auto-discovery, the
+CLI checks parent directories for `.agentic-board.json` or an initialized
+`.agentic-board/`. In a linked Git worktree it also searches upward from the
+common repository root. A config can specify
+`{"store":"unix:///tmp/board.sock","project":"product"}`. Relative store paths
+in a config are relative to that config's directory. Confirm the resolved target
+with `info`.
 
-`init` uses the selected store or creates `.swarma-board/` in the current
+`init` uses the selected store or creates `.agentic-board/` in the current
 directory. Use `--dir` to choose a local destination. For a remote store it
 creates a project on the selected server. The default project ID is derived
 from the current directory name.
@@ -31,10 +32,10 @@ from the current directory name.
 | --- | --- |
 | `init`, `info` | `init --project ID --dir PATH`, `info --json` |
 | `add TYPE "Title"` | `--parent ID --desc TEXT --ac TEXT --priority high --repo NAME --label A,B --blocked-by ID1,ID2 --check TEXT`; repeat `--check` |
-| `show ID` or `get ID` | Notes, checklist, resources, revision |
+| `show ID` or `get ID` | Notes, checklist, child rollup (for epic/story), resources, revision |
 | `list` or `ls` | `--type TYPE --status STATUS --parent ID --repo NAME --assignee WORKER --label LABEL --blocked --search TEXT`; `--unblocked` for the opposite filter |
 | `update ID` | `--title TEXT --desc TEXT --ac TEXT --status STATUS --priority PRIORITY --parent ID --repo NAME --assignee WORKER --branch BRANCH --commit SHA --add-label A,B --rm-label C`; use `--field=` to clear optional text fields |
-| `status ID STATUS` | `--commit SHA --note TEXT` |
+| `status ID STATUS` | `--commit SHA --note TEXT --author WORKER` |
 | `claim ID --by WORKER` | `--branch BRANCH --note TEXT` |
 | `release ID` | `--by WORKER --status open\|blocked --note TEXT`; defaults to `open` |
 | `link ID --blocked-by BLOCKER` | Add a dependency from `ID` to its prerequisite |
@@ -48,9 +49,12 @@ from the current directory name.
 | `resource get ID NAME` | Write the provider's payload (file bytes or link URI) to stdout or `-o FILE` |
 | `resource rm ID NAME` | Remove an attachment |
 | `frontier` | `--all` includes assigned work; narrow with `--type TYPE --repo NAME` |
-| `plan [SCOPE_ID]` | `--active`, `--phase N` (1-based), or `--critical-path` (omit phase rows) |
+| `plan [SCOPE_ID]` | `--active`, `--phase N` (1-based), or `--critical-path` (mutually exclusive with `--phase`) |
 | `diagnose` | Print cycles, problems, and warnings |
 | `export FILE_OR_DASH`, `import FILE_OR_DASH` | Transfer a JSON snapshot with attachment bytes; `-` means stdout or stdin |
+| `q '<query>'` | Layer-1 Query DSL (`schema()`, `guide()`, `get`, `list`, `count`, `distinct`, `summary`, `frontier`, `plan`, `diagnose`, `resources`); `;` batching; `--format compact\|llm\|json` (default `compact`, or `json` with `--json`) |
+| `m '<mutation>'` | Layer-3 Mutation DSL (`create`, `update`, `status`, `claim`, `release`, `link`, `unlink`, `note`, `check`, `delete`, `remove_resource`); fail-stop `;` batching with chained `--if-match` CAS; `--dry-run`, `--confirm` (required for `delete`/`remove_resource`), `--author NAME`, `--format compact\|llm\|json` |
+| `grep '<pattern>'` | Layer-2 scoped full-text RE2 regex search across elements, notes, and UTF-8 resources over `DataProvider` (local & remote parity); `--file GLOB`, `-i`/`--ignore-case`, `-C`/`--context N`, `--format compact\|llm\|json` |
 | `version [--remote]` | Read client build info or the selected server's version |
 
 Types are `epic`, `story`, `task`, and `bug`. Statuses are `open`,
@@ -61,12 +65,22 @@ Types are `epic`, `story`, `task`, and `bug`. Statuses are `open`,
 `code`, `message`, and optional `details` to stderr. Snapshot exports to stdout
 are always JSON. Resource downloads to stdout emit the raw payload.
 
+## Server flags (`agentic-board-server`)
+
+| Flag | Environment | Meaning |
+| --- | --- | --- |
+| `--data-dir PATH` | `AGENTIC_BOARD_DATA_DIR` | Directory holding per-project stores (`0700`, required) |
+| `--listen ADDR` | `AGENTIC_BOARD_LISTEN` | TCP listen address (defaults to `127.0.0.1:8080` if neither listen nor unix socket is set) |
+| `--unix-socket PATH` | `AGENTIC_BOARD_UNIX_SOCKET` | Unix domain socket path (mode `0600`) |
+| `--token SECRET` | `AGENTIC_BOARD_TOKEN` | Bearer token (required for non-loopback `--listen`) |
+| `--version` | *(none)* | Print server version and exit |
+
 ## Exit codes and recovery
 
 | Exit | Meaning |
 | --- | --- |
 | 0 | Success |
-| 1 | Storage or transport failure, unusable plan, or unhealthy diagnosis |
+| 1 | Storage or transport failure, payload limit exceeded, unusable plan, or unhealthy diagnosis |
 | 2 | Invalid arguments, configuration, or input |
 | 3 | Unauthorized or forbidden |
 | 4 | Missing element/project or a state conflict |
@@ -77,7 +91,8 @@ are always JSON. Resource downloads to stdout emit the raw payload.
   choose other work from `frontier`.
 - `blocked` — Inspect `blocked_by` with `show` and use `plan --active` to
   see prerequisites. Resolve them before claiming or advancing the dependent.
-- An unusable plan and an unhealthy diagnosis print their findings before
-  exiting 1. Read stdout for the cycles or problems.
+- An unusable plan (`unusable_plan`) and an unhealthy diagnosis
+  (`unhealthy_board`) print their full findings before exiting 1. Read stdout
+  for the cycles or problems.
 - `status --note` applies the status, optional commit SHA, and note atomically
-  in one revision bump (and honors `--if-match REV`).
+  in one revision bump (and honors `--if-match REV` and `--author`).

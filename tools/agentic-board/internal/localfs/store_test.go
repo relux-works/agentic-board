@@ -1,0 +1,773 @@
+package localfs
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/relux-works/agentic-board/internal/model"
+)
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func wantErr(t *testing.T, err error, target *model.Error) *model.Error {
+	t.Helper()
+	if !errors.Is(err, target) {
+		t.Fatalf("got %v, want %v", err, target)
+	}
+	e, _ := model.AsError(err)
+	return e
+}
+
+func initStore(t *testing.T, dir string) *Store {
+	t.Helper()
+	s, err := Init(dir, "fixture")
+	must(t, err)
+	t.Cleanup(func() { must(t, s.Close()) })
+	return s
+}
+
+func openStoreHelper(t *testing.T, dir string) *Store {
+	t.Helper()
+	s, err := Open(dir)
+	must(t, err)
+	t.Cleanup(func() { must(t, s.Close()) })
+	return s
+}
+
+func task(t *testing.T, s *Store) model.Element {
+	t.Helper()
+	el, _, err := s.Create(t.Context(), model.CreateInput{Type: "task", Title: "work"}, nil)
+	must(t, err)
+	return el
+}
+
+func TestLifecycleAndPermissions(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "nested", "store")
+	_, err := Open(dir)
+	wantErr(t, err, model.ErrNotFound)
+	_, err = Init(dir, "INVALID")
+	wantErr(t, err, model.ErrInvalidRequest)
+	s, err := OpenOrCreate(dir, "fixture")
+	must(t, err)
+	defer s.Close()
+	_, err = Init(dir, "fixture")
+	wantErr(t, err, model.ErrAlreadyExists)
+	// Project identity mismatch on OpenOrCreate / OpenWithProject MUST fail closed.
+	_, err = OpenOrCreate(dir, "wrong-project")
+	wantErr(t, err, model.ErrInvalidRequest)
+	_, err = OpenWithProject(ctx, dir, "wrong-project")
+	wantErr(t, err, model.ErrInvalidRequest)
+
+	also, err := OpenOrCreate(dir, "fixture")
+	must(t, err)
+	defer also.Close()
+	el := task(t, s)
+	got, rev, err := also.Get(ctx, "task-001")
+	must(t, err)
+	if got.ID != el.ID || rev != 1 {
+		t.Fatal(got, rev)
+	}
+	info, err := s.Info(ctx)
+	must(t, err)
+	abs, err := filepath.EvalSymlinks(dir)
+	must(t, err)
+	if info.Project != "fixture" || info.Mode != "local" || info.Target != abs || info.Revision != rev {
+		t.Fatal(info)
+	}
+	// Verify 0700 dirs, 0600 files, and zero legacy .blob-transaction directory.
+	if runtime.GOOS != "windows" {
+		for _, p := range []string{dir, filepath.Join(dir, "blobs")} {
+			fi, err := os.Stat(p)
+			must(t, err)
+			if fi.Mode().Perm() != 0700 {
+				t.Fatalf("%s perm = %o, want 0700", p, fi.Mode().Perm())
+			}
+		}
+		for _, p := range []string{filepath.Join(dir, "board.json"), filepath.Join(dir, "board.lock")} {
+			fi, err := os.Stat(p)
+			must(t, err)
+			if fi.Mode().Perm() != 0600 {
+				t.Fatalf("%s perm = %o, want 0600", p, fi.Mode().Perm())
+			}
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(dir, ".blob-transaction")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("unexpected legacy journal dir: %v", err)
+	}
+	r, err := s.Diagnose(ctx)
+	must(t, err)
+	if !r.Healthy || r.Revision != rev {
+		t.Fatal(r)
+	}
+}
+
+func TestOrderedPersistenceEventsAndFailureMatrix(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. Verify exact Init ordering including parent_dir_sync.
+	var initEvents []string
+	dir := filepath.Join(t.TempDir(), "fresh-store")
+	s, err := openStore(ctx, dir, "fixture", true, false, func(ev string) error {
+		initEvents = append(initEvents, ev)
+		return nil
+	})
+	must(t, err)
+	defer s.Close()
+	wantInit := []string{"blobs_dir_sync", "manifest_write", "manifest_sync", "manifest_close", "manifest_rename", "root_dir_sync", "parent_dir_sync"}
+	if !reflect.DeepEqual(initEvents, wantInit) {
+		t.Fatalf("init events = %v, want %v", initEvents, wantInit)
+	}
+
+	// 2. Verify exact ordered atomic commit events (manifest bound check -> blob publish -> blobs_dir_sync -> manifest commit -> root_dir_sync -> completeness -> enumerate -> GC).
+	el := task(t, s)
+	_, _, err = s.AttachResource(ctx, el.ID, model.ResourceInput{Kind: "file", Name: "doc"}, strings.NewReader("v1"), nil)
+	must(t, err)
+	var commitEvents []string
+	s.backend.hook = func(ev string) error {
+		commitEvents = append(commitEvents, ev)
+		return nil
+	}
+	_, revV2, err := s.AttachResource(ctx, el.ID, model.ResourceInput{Kind: "file", Name: "doc"}, strings.NewReader("v2"), nil)
+	must(t, err)
+	wantCommit := []string{
+		"manifest_bound_check",
+		"blob_write", "blob_sync", "blob_close", "blob_rename",
+		"blobs_dir_sync",
+		"manifest_write", "manifest_sync", "manifest_close", "manifest_rename",
+		"root_dir_sync",
+		"completeness_verify", "blobs_enumerate",
+		"gc_unlink", "gc_dir_sync",
+	}
+	if !reflect.DeepEqual(commitEvents, wantCommit) {
+		t.Fatalf("commit events = %v, want %v", commitEvents, wantCommit)
+	}
+	// Verify reused blob STILL executes blobs_dir_sync!
+	commitEvents = nil
+	_, _, err = s.AttachResource(ctx, el.ID, model.ResourceInput{Kind: "file", Name: "doc-copy"}, strings.NewReader("v2"), nil)
+	must(t, err)
+	if !slices.Contains(commitEvents, "blobs_dir_sync") {
+		t.Fatalf("reused blob skipped blobs_dir_sync: %v", commitEvents)
+	}
+	// Shared digest survives removing one logical reference!
+	_, err = s.RemoveResource(ctx, el.ID, "doc-copy", nil)
+	must(t, err)
+	_, rc, _, err := s.ReadResource(ctx, el.ID, "doc")
+	must(t, err)
+	gotV2, _ := io.ReadAll(rc)
+	must(t, rc.Close())
+	if string(gotV2) != "v2" {
+		t.Fatalf("shared digest deleted prematurely: %q", gotV2)
+	}
+	s.backend.hook = nil
+	_ = revV2
+
+	// 3. Oversized manifest >16 MiB produces ZERO blob writes and leaves Rev N intact.
+	s.backend.hook = func(ev string) error {
+		if strings.HasPrefix(ev, "blob_") {
+			t.Fatalf("oversized manifest published blob event %s", ev)
+		}
+		return nil
+	}
+	hugeDesc := strings.Repeat("Z", model.MaxJSONBytes)
+	_, rOversize, err := s.Update(ctx, el.ID, model.UpdatePatch{Description: &hugeDesc}, nil)
+	wantErr(t, err, model.ErrPayloadTooLarge)
+	if rOversize != 0 {
+		t.Fatalf("expected rev=0 on oversized manifest, got %d", rOversize)
+	}
+	s.backend.hook = nil
+
+	// 4. Boundary-by-boundary pre-rename failure injection: blob_write..manifest_rename.
+	preRenameBoundaries := []string{
+		"blob_write", "blob_sync", "blob_close", "blob_rename",
+		"blobs_dir_sync",
+		"manifest_write", "manifest_sync", "manifest_close", "manifest_rename",
+	}
+	for _, boundary := range preRenameBoundaries {
+		t.Run("pre-rename/"+boundary, func(t *testing.T) {
+			d := t.TempDir()
+			st := initStore(t, d)
+			item := task(t, st)
+			_, revBefore, err := st.AttachResource(ctx, item.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("old"), nil)
+			must(t, err)
+			st.backend.hook = func(ev string) error {
+				if ev == boundary {
+					return errors.New("injected " + boundary)
+				}
+				return nil
+			}
+			_, revGot, err := st.AttachResource(ctx, item.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("new-"+boundary), nil)
+			wantErr(t, err, model.ErrStorageError)
+			if revGot != 0 {
+				t.Fatalf("expected rev=0, got %d", revGot)
+			}
+			st.backend.hook = nil
+			info, err := st.Info(ctx)
+			must(t, err)
+			if info.Revision != revBefore {
+				t.Fatalf("revision changed on pre-rename failure: %d != %d", info.Revision, revBefore)
+			}
+			_, rc, _, err := st.ReadResource(ctx, item.ID, "f")
+			must(t, err)
+			data, _ := io.ReadAll(rc)
+			must(t, rc.Close())
+			if string(data) != "old" {
+				t.Fatalf("old blob lost on %s failure: %q", boundary, data)
+			}
+			// Reopening sweeps any orphan temps/blobs cleanly and is idempotent.
+			reopened := openStoreHelper(t, d)
+			diag, err := reopened.Diagnose(ctx)
+			must(t, err)
+			if !diag.Healthy {
+				t.Fatalf("unhealthy after recovery: %+v", diag)
+			}
+		})
+	}
+
+	// 5. Post-rename root_dir_sync failure -> commit_uncertain, rev=0, BOTH generations preserved.
+	t.Run("renamed-but-unsynced/root_dir_sync", func(t *testing.T) {
+		d := t.TempDir()
+		st := initStore(t, d)
+		item := task(t, st)
+		oldRes, revBefore, err := st.AttachResource(ctx, item.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("gen1"), nil)
+		must(t, err)
+		st.backend.hook = func(ev string) error {
+			if ev == "root_dir_sync" {
+				return errors.New("injected root_dir_sync")
+			}
+			return nil
+		}
+		_, revGot, err := st.AttachResource(ctx, item.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("gen2"), nil)
+		me := wantErr(t, err, model.ErrStorageError)
+		if revGot != 0 || me.Details["commit_uncertain"] != true || me.Details["revision"] != uint64(revBefore+1) {
+			t.Fatalf("unexpected uncertain error: rev=%d err=%+v", revGot, me)
+		}
+		// BOTH blob generations MUST still exist on disk!
+		newSHA := sha256Hex([]byte("gen2"))
+		for _, sha := range []string{oldRes.SHA256, newSHA} {
+			if _, err := os.Stat(filepath.Join(d, "blobs", sha)); err != nil {
+				t.Fatalf("generation blob %s missing after root_dir_sync failure: %v", sha, err)
+			}
+		}
+		// Fresh Open with failing recovery_root_dir_sync MUST fail and preserve BOTH generations!
+		_, err = openStore(ctx, d, "", false, true, func(ev string) error {
+			if ev == "recovery_root_dir_sync" {
+				return errors.New("injected recovery sync fail")
+			}
+			return nil
+		})
+		wantErr(t, err, model.ErrStorageError)
+		for _, sha := range []string{oldRes.SHA256, newSHA} {
+			if _, err := os.Stat(filepath.Join(d, "blobs", sha)); err != nil {
+				t.Fatalf("generation blob %s deleted despite recovery_root_dir_sync failure", sha)
+			}
+		}
+		// Fresh Open with working sync executes recovery_blobs_dir_sync + recovery_root_dir_sync, then retires gen1!
+		var recEvents []string
+		reopened, err := openStore(ctx, d, "", false, true, func(ev string) error {
+			recEvents = append(recEvents, ev)
+			return nil
+		})
+		must(t, err)
+		defer reopened.Close()
+		if !slices.Contains(recEvents, "recovery_blobs_dir_sync") || !slices.Contains(recEvents, "recovery_root_dir_sync") {
+			t.Fatalf("missing pre-GC recovery sync barrier: %v", recEvents)
+		}
+		if _, err := os.Stat(filepath.Join(d, "blobs", oldRes.SHA256)); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("old gen1 blob was not swept after durable recovery")
+		}
+		// Repeated Open recovery is a clean no-op.
+		reopened2 := openStoreHelper(t, d)
+		info, err := reopened2.Info(ctx)
+		must(t, err)
+		if info.Revision != revBefore+1 {
+			t.Fatalf("unexpected revision: %d", info.Revision)
+		}
+	})
+
+	// 6. Completeness / enumeration failure -> committed:true, incomplete_siblings:true, 0 unlinks.
+	for _, boundary := range []string{"completeness_verify", "blobs_enumerate"} {
+		t.Run("post-durability/"+boundary, func(t *testing.T) {
+			d := t.TempDir()
+			st := initStore(t, d)
+			item := task(t, st)
+			oldRes, revBefore, err := st.AttachResource(ctx, item.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("gen1"), nil)
+			must(t, err)
+			st.backend.hook = func(ev string) error {
+				if ev == boundary {
+					return errors.New("injected " + boundary)
+				}
+				return nil
+			}
+			_, revGot, err := st.AttachResource(ctx, item.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("gen2"), nil)
+			me := wantErr(t, err, model.ErrStorageError)
+			if revGot != 0 || me.Details["committed"] != true || me.Details["incomplete_siblings"] != true || me.Details["revision"] != uint64(revBefore+1) {
+				t.Fatalf("unexpected completeness failure: rev=%d err=%+v", revGot, me)
+			}
+			// Old blob preserved (0 unlinks)!
+			if _, err := os.Stat(filepath.Join(d, "blobs", oldRes.SHA256)); err != nil {
+				t.Fatalf("old blob unlinked despite %s failure", boundary)
+			}
+		})
+	}
+
+	// 7. Post-durability GC unlink/sync failure -> commit SUCCEEDS returning rev=N+1, next Open sweeps orphans!
+	for _, boundary := range []string{"gc_unlink", "gc_dir_sync"} {
+		t.Run("post-durability/"+boundary, func(t *testing.T) {
+			d := t.TempDir()
+			st := initStore(t, d)
+			item := task(t, st)
+			oldRes, revBefore, err := st.AttachResource(ctx, item.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("gen1"), nil)
+			must(t, err)
+			st.backend.hook = func(ev string) error {
+				if ev == boundary {
+					return errors.New("injected " + boundary)
+				}
+				return nil
+			}
+			_, revGot, err := st.AttachResource(ctx, item.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("gen2"), nil)
+			must(t, err)
+			if revGot != revBefore+1 {
+				t.Fatalf("expected committed rev %d on %s failure, got %d", revBefore+1, boundary, revGot)
+			}
+			reopened := openStoreHelper(t, d)
+			if _, err := os.Stat(filepath.Join(d, "blobs", oldRes.SHA256)); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("orphan not swept on reopen after %s", boundary)
+			}
+			_ = reopened
+		})
+	}
+
+	// 8. Readable degraded state: externally deleted or corrupted blob -> Open succeeds skipping GC, Diagnose reports problem!
+	t.Run("readable-degraded-state", func(t *testing.T) {
+		d := t.TempDir()
+		st := initStore(t, d)
+		item := task(t, st)
+		res, _, err := st.AttachResource(ctx, item.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("good"), nil)
+		must(t, err)
+		orphanSHA := sha256Hex([]byte("orphan-keep"))
+		must(t, os.WriteFile(filepath.Join(d, "blobs", orphanSHA), []byte("orphan-keep"), 0600))
+		// Corrupt the referenced blob bytes on disk.
+		must(t, os.WriteFile(filepath.Join(d, "blobs", res.SHA256), []byte("xxxx"), 0600))
+		reopened := openStoreHelper(t, d)
+		// Orphan MUST be preserved because completeness failed!
+		if _, err := os.Stat(filepath.Join(d, "blobs", orphanSHA)); err != nil {
+			t.Fatalf("degraded Open performed unsafe GC: %v", err)
+		}
+		diag, err := reopened.Diagnose(ctx)
+		must(t, err)
+		if diag.Healthy || !slices.Contains(diag.Problems, model.Problem{ElementID: item.ID, TargetID: "f", Reason: "corrupt_blob"}) {
+			t.Fatalf("expected corrupt_blob in diagnose: %+v", diag)
+		}
+	})
+}
+
+func TestConcurrentClaimAndCAS(t *testing.T) {
+	const count = 24
+	ctx := t.Context()
+	dir := t.TempDir()
+	s := initStore(t, dir)
+	other := openStoreHelper(t, dir)
+	el := task(t, s)
+	run := func(fn func(*Store, int) error, conflict *model.Error) {
+		t.Helper()
+		errs := make(chan error, count)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range count {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				stores := [2]*Store{s, other}
+				errs <- fn(stores[i%2], i)
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		winners := 0
+		for err := range errs {
+			if err == nil {
+				winners++
+			} else {
+				e := wantErr(t, err, conflict)
+				if conflict == model.ErrAlreadyClaimed && e.Details["current_assignee"] == nil {
+					t.Fatal(e)
+				}
+			}
+		}
+		if winners != 1 {
+			t.Fatalf("winners %d", winners)
+		}
+	}
+	run(func(store *Store, i int) error {
+		_, _, err := store.Claim(ctx, "task-001", model.ClaimInput{Assignee: fmt.Sprintf("worker-%d", i)}, nil)
+		return err
+	}, model.ErrAlreadyClaimed)
+	got, rev, err := s.Get(ctx, el.ID)
+	must(t, err)
+	if got.Assignee == "" || got.Status != "in_progress" || rev != 2 {
+		t.Fatal(got, rev)
+	}
+	run(func(store *Store, i int) error {
+		_, _, err := store.AddNote(ctx, el.ID, "worker", fmt.Sprint(i), &rev)
+		return err
+	}, model.ErrRevisionConflict)
+	got, next, err := s.Get(ctx, el.ID)
+	must(t, err)
+	if next != rev+1 || len(got.Notes) != 1 {
+		t.Fatal(got, next)
+	}
+}
+
+func TestOSLockHelper(t *testing.T) {
+	dir := os.Getenv("BOARD_TEST_LOCK_DIR")
+	if dir == "" {
+		t.Skip("subprocess helper")
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "board.lock"), os.O_RDWR, 0)
+	must(t, err)
+	defer f.Close()
+	unlock, err := fileLock(t.Context(), f, true)
+	must(t, err)
+	defer unlock()
+	must(t, os.WriteFile(filepath.Join(dir, "ready"), nil, 0600))
+	_, err = io.Copy(io.Discard, os.Stdin)
+	must(t, err)
+}
+
+func TestLockWaitHonorsContextAndDefaultTimeout(t *testing.T) {
+	dir := t.TempDir()
+	s := initStore(t, dir)
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestOSLockHelper$")
+	cmd.Env = append(os.Environ(), "BOARD_TEST_LOCK_DIR="+dir)
+	in, err := cmd.StdinPipe()
+	must(t, err)
+	must(t, cmd.Start())
+	defer func() { must(t, in.Close()); must(t, cmd.Wait()) }()
+	ready, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	err = retry(ready, func() (bool, error) {
+		_, err := os.Stat(filepath.Join(dir, "ready"))
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return err == nil, err
+	})
+	must(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	_, err = s.Info(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	// DefaultLockTimeout fires with ErrUnavailable when caller has no deadline.
+	orig := DefaultLockTimeout
+	DefaultLockTimeout = 40 * time.Millisecond
+	defer func() { DefaultLockTimeout = orig }()
+	_, err = s.Info(context.Background())
+	wantErr(t, err, model.ErrUnavailable)
+}
+
+func TestSymlinksFIFOsAndManifestTampering(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	s := initStore(t, dir)
+	el := task(t, s)
+	res, _, err := s.AttachResource(ctx, el.ID, model.ResourceInput{Kind: "file", Name: "nested/proof"}, strings.NewReader("before"), nil)
+	must(t, err)
+
+	// In-root and out-of-root symlinks on blobs/<sha256> MUST be refused.
+	blobFile := filepath.Join(dir, "blobs", res.SHA256)
+	out := filepath.Join(t.TempDir(), "outside")
+	must(t, os.WriteFile(out, []byte("untouched"), 0600))
+	must(t, os.Remove(blobFile))
+	must(t, os.Symlink(out, blobFile))
+	_, _, _, err = s.ReadResource(ctx, el.ID, "nested/proof")
+	wantErr(t, err, model.ErrInvalidResource)
+	must(t, os.Remove(blobFile))
+	// In-root symlink (pointing to ../board.json inside os.Root!) MUST ALSO be refused!
+	must(t, os.Symlink("../board.json", blobFile))
+	_, _, _, err = s.ReadResource(ctx, el.ID, "nested/proof")
+	wantErr(t, err, model.ErrInvalidResource)
+	must(t, os.Remove(blobFile))
+
+	// FIFO dropped at blob path MUST be refused without hanging!
+	if runtime.GOOS != "windows" {
+		must(t, syscall.Mkfifo(blobFile, 0600))
+		_, _, _, err = s.ReadResource(ctx, el.ID, "nested/proof")
+		wantErr(t, err, model.ErrInvalidResource)
+		must(t, os.Remove(blobFile))
+	}
+
+	// Symlink at board.json (in-root to board.lock) MUST be refused!
+	d2 := t.TempDir()
+	s2 := initStore(t, d2)
+	must(t, os.Remove(filepath.Join(d2, "board.json")))
+	must(t, os.Symlink("board.lock", filepath.Join(d2, "board.json")))
+	_, err = s2.Info(ctx)
+	wantErr(t, err, model.ErrStorageError)
+
+	// Case-folded duplicate keys / incomplete manifest MUST be refused!
+	d3 := t.TempDir()
+	_ = initStore(t, d3)
+	for _, bad := range []string{
+		`{"project":"fixture","schema_version":2,"counters":{},"elements":[],"Elements":[]}`,
+		`{"project":"fixture","schema_version":2}`,
+		`{"project":"fixture","schema_version":99,"counters":{},"elements":[]}`,
+		`{"project":"fixture","schema_version":2,"counters":{},"elements":[{"id":"TASK-001","type":"task","title":"x","status":"open","priority":"medium","resources":[{"name":"a","sha256":"` + strings.Repeat("a", 64) + `"}]}]}`,
+	} {
+		must(t, os.WriteFile(filepath.Join(d3, "board.json"), []byte(bad), 0600))
+		_, err := Open(d3)
+		wantErr(t, err, model.ErrStorageError)
+	}
+}
+
+func TestCaseDistinctNamesAndConcurrentReaderIsolation(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	s := initStore(t, dir)
+	el := task(t, s)
+	_, _, err := s.AttachResource(ctx, el.ID, model.ResourceInput{Kind: "file", Name: "docs/file"}, strings.NewReader("lower"), nil)
+	must(t, err)
+	_, _, err = s.AttachResource(ctx, el.ID, model.ResourceInput{Kind: "file", Name: "docs/FILE"}, strings.NewReader("upper"), nil)
+	must(t, err)
+	_, _, err = s.AttachResource(ctx, el.ID, model.ResourceInput{Kind: "file", Name: "DOCS/file"}, strings.NewReader("mixed"), nil)
+	must(t, err)
+
+	// Open reader stays valid across atomic overwrite + post-commit GC!
+	_, r, rev1, err := s.ReadResource(ctx, el.ID, "docs/file")
+	must(t, err)
+	_, rev2, err := s.AttachResource(ctx, el.ID, model.ResourceInput{Kind: "file", Name: "docs/file"}, strings.NewReader("replaced"), nil)
+	must(t, err)
+	if rev2 != rev1+1 {
+		t.Fatalf("unexpected rev %d -> %d", rev1, rev2)
+	}
+	data, err := io.ReadAll(r)
+	must(t, err)
+	must(t, r.Close())
+	if string(data) != "lower" {
+		t.Fatalf("open reader corrupted across overwrite: %q", data)
+	}
+	snap, err := s.Export(ctx)
+	must(t, err)
+	if string(snap.Blobs[el.ID+"/docs/file"]) != "replaced" || string(snap.Blobs[el.ID+"/docs/FILE"]) != "upper" || string(snap.Blobs[el.ID+"/DOCS/file"]) != "mixed" {
+		t.Fatalf("case-distinct blobs mismatch: %+v", snap.Blobs)
+	}
+}
+
+func TestLinkedWorktreeAndRemoteConfigDiscovery(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	must(t, err)
+	mainRoot := filepath.Join(root, "main")
+	linkedRoot := filepath.Join(root, "linked")
+	hooks := filepath.Join(root, "hooks")
+	for _, p := range []string{mainRoot, linkedRoot, hooks} {
+		must(t, os.Mkdir(p, 0755))
+	}
+	git := func(dir string, args ...string) {
+		t.Helper()
+		args = append([]string{"-c", "user.name=Fixture", "-c", "user.email=fixture", "-c", "commit.gpgSign=false", "-c", "core.hooksPath=" + hooks}, args...)
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	config := filepath.Join(mainRoot, ConfigFileName)
+	must(t, os.WriteFile(config, []byte(`{"store":"shared/store","project":"fixture"}`), 0600))
+	for _, repo := range []string{"one", "two"} {
+		main := filepath.Join(mainRoot, repo)
+		wt := filepath.Join(linkedRoot, repo)
+		must(t, os.Mkdir(main, 0755))
+		git(main, "init", "-q")
+		git(main, "commit", "-q", "--allow-empty", "-m", "fixture")
+		git(main, "worktree", "add", "-q", "--detach", wt)
+		cwd := filepath.Join(wt, "src", "lib")
+		must(t, os.MkdirAll(cwd, 0755))
+		want := Discovery{Kind: "config", Store: filepath.Join(mainRoot, "shared", "store"), Project: "fixture", ConfigFile: config, WorktreeRoot: wt}
+		got, err := Discover(cwd)
+		must(t, err)
+		if got != want {
+			t.Fatalf("got %+v want %+v", got, want)
+		}
+		dotGit, err := os.ReadFile(filepath.Join(wt, ".git"))
+		must(t, err)
+		admin := strings.TrimSpace(strings.TrimPrefix(string(dotGit), "gitdir:"))
+		must(t, os.Remove(filepath.Join(admin, "commondir")))
+		got, err = Discover(cwd)
+		must(t, err)
+		if got != want {
+			t.Fatal(got)
+		}
+		local := filepath.Join(wt, StoreDirName)
+		initStore(t, local)
+		got, err = Discover(cwd)
+		must(t, err)
+		if got.Kind != "store" || got.Store != local || got.Project != "fixture" {
+			t.Fatal(got)
+		}
+	}
+	for _, url := range []string{"http://127.0.0.1:8642", "https://board.example.invalid", "unix:///tmp/board.sock"} {
+		dir := t.TempDir()
+		sub := filepath.Join(dir, "backend", "pkg")
+		must(t, os.MkdirAll(sub, 0o755))
+		cfg := filepath.Join(dir, ConfigFileName)
+		must(t, os.WriteFile(cfg, []byte(`{"store":"`+url+`","project":"note-hub"}`), 0o600))
+		got, err := Discover(sub)
+		must(t, err)
+		if got.Kind != "remote" || got.Store != url || got.Project != "note-hub" || got.ConfigFile != cfg {
+			t.Fatalf("Discover(%q) = %+v", sub, got)
+		}
+	}
+	// Malformed or symlinked config MUST fail with ErrInvalidRequest (exit 2).
+	badDir := t.TempDir()
+	must(t, os.WriteFile(filepath.Join(badDir, ConfigFileName), []byte(`{"store":"x","unknown":1}`), 0600))
+	_, err = Discover(badDir)
+	wantErr(t, err, model.ErrInvalidRequest)
+
+	symDir := t.TempDir()
+	target := filepath.Join(t.TempDir(), "real.json")
+	must(t, os.WriteFile(target, []byte(`{"store":"x"}`), 0600))
+	must(t, os.Symlink(target, filepath.Join(symDir, ConfigFileName)))
+	_, err = Discover(symDir)
+	wantErr(t, err, model.ErrInvalidRequest)
+}
+
+// Dedicated single-purpose mutation kill tests with unique MUTATION_KILL markers.
+
+func TestMutKill_LocalFS_CASConflict(t *testing.T) {
+	s := initStore(t, t.TempDir())
+	el := task(t, s)
+	stale := model.Revision(0)
+	if _, _, err := s.AddNote(t.Context(), el.ID, "w", "hi", &stale); !errors.Is(err, model.ErrRevisionConflict) {
+		t.Fatalf("MUTATION_KILL:localfs-cas-conflict expected ErrRevisionConflict, got %v", err)
+	}
+}
+
+func TestMutKill_LocalFS_InRootSymlinkRefused(t *testing.T) {
+	dir := t.TempDir()
+	s := initStore(t, dir)
+	el := task(t, s)
+	res, _, err := s.AttachResource(t.Context(), el.ID, model.ResourceInput{Kind: "file", Name: "a"}, strings.NewReader("data"), nil)
+	must(t, err)
+	blob := filepath.Join(dir, "blobs", res.SHA256)
+	target := filepath.Join(dir, "blobs", "inroot-target")
+	must(t, os.WriteFile(target, []byte("data"), 0600))
+	must(t, os.Remove(blob))
+	must(t, os.Symlink("inroot-target", blob))
+	if _, _, _, err := s.ReadResource(t.Context(), el.ID, "a"); !errors.Is(err, model.ErrInvalidResource) {
+		t.Fatalf("MUTATION_KILL:localfs-inroot-symlink expected ErrInvalidResource, got %v", err)
+	}
+}
+
+func TestMutKill_LocalFS_ReusedBlobDirSync(t *testing.T) {
+	dir := t.TempDir()
+	s := initStore(t, dir)
+	el := task(t, s)
+	_, _, err := s.AttachResource(t.Context(), el.ID, model.ResourceInput{Kind: "file", Name: "a"}, strings.NewReader("same"), nil)
+	must(t, err)
+	synced := false
+	s.backend.hook = func(ev string) error {
+		if ev == "blobs_dir_sync" {
+			synced = true
+		}
+		return nil
+	}
+	// Mutating metadata while keeping existing blob exercises reused-blob dir sync with empty staged map.
+	_, _, err = s.AddNote(t.Context(), el.ID, "lead", "keep blob", nil)
+	must(t, err)
+	if !synced {
+		t.Fatalf("MUTATION_KILL:localfs-reused-blob-dir-sync blobs_dir_sync did not run for reused blob")
+	}
+}
+
+func TestMutKill_LocalFS_CompletenessGateSkipsGC(t *testing.T) {
+	dir := t.TempDir()
+	s := initStore(t, dir)
+	el := task(t, s)
+	oldRes, _, err := s.AttachResource(t.Context(), el.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("v1"), nil)
+	must(t, err)
+	s.backend.hook = func(ev string) error {
+		if ev == "completeness_verify" {
+			return errors.New("fail completeness")
+		}
+		return nil
+	}
+	_, _, attachErr := s.AttachResource(t.Context(), el.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("v2"), nil)
+	if !errors.Is(attachErr, model.ErrStorageError) {
+		t.Fatalf("MUTATION_KILL:localfs-completeness-skips-gc expected ErrStorageError on completeness failure, got %v", attachErr)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "blobs", oldRes.SHA256)); err != nil {
+		t.Fatalf("MUTATION_KILL:localfs-completeness-skips-gc old blob was deleted despite completeness failure")
+	}
+}
+
+func TestMutKill_LocalFS_RecoveryDirSyncBarrier(t *testing.T) {
+	dir := t.TempDir()
+	s := initStore(t, dir)
+	el := task(t, s)
+	_, _, err := s.AttachResource(t.Context(), el.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("v1"), nil)
+	must(t, err)
+	orphan := sha256Hex([]byte("orphan"))
+	must(t, os.WriteFile(filepath.Join(dir, "blobs", orphan), []byte("orphan"), 0600))
+	_, err = openStore(t.Context(), dir, "", false, true, func(ev string) error {
+		if ev == "recovery_root_dir_sync" {
+			return errors.New("sync failed")
+		}
+		return nil
+	})
+	if err == nil {
+		t.Fatalf("MUTATION_KILL:localfs-recovery-sync-barrier expected error when recovery_root_dir_sync fails")
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "blobs", orphan)); statErr != nil {
+		t.Fatalf("MUTATION_KILL:localfs-recovery-sync-barrier orphan deleted before recovery sync barrier succeeded")
+	}
+}
+
+func TestMutKill_LocalFS_DiscoverRemotePreserved(t *testing.T) {
+	d, err := ParseConfig("/tmp/work", []byte(`{"store":"unix:///tmp/board.sock","project":"demo"}`))
+	must(t, err)
+	if d.Kind != "remote" || d.Store != "unix:///tmp/board.sock" {
+		t.Fatalf("MUTATION_KILL:localfs-discover-remote remote URL corrupted: %+v", d)
+	}
+}
+
+func FuzzDiscoverConfig(f *testing.F) {
+	f.Add([]byte(`{"store":"./.agentic-board","project":"demo"}`))
+	f.Add([]byte(`{"store":"http://127.0.0.1:8080","project":"demo"}`))
+	f.Add([]byte(`{"store":"unix:///tmp/b.sock"}`))
+	f.Add([]byte(`{"store":"","project":"BAD"}`))
+	f.Add([]byte(`{"store":"x","Store":"y"}`))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		d, err := ParseConfig("/tmp/work", data)
+		if err == nil {
+			if d.Store == "" || (d.Project != "" && !model.ValidProjectID(d.Project)) {
+				t.Fatalf("invalid config accepted: %+v", d)
+			}
+		} else if !errors.Is(err, model.ErrInvalidRequest) {
+			t.Fatalf("non-ErrInvalidRequest config error: %v", err)
+		}
+	})
+}

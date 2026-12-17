@@ -1,0 +1,302 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+
+	"github.com/relux-works/agentic-board/internal/localfs"
+	"github.com/relux-works/agentic-board/internal/model"
+	"github.com/relux-works/agentic-board/internal/remote"
+)
+
+var commit = "dev"
+
+type sharedProvider struct {
+	model.DataProvider
+}
+
+func (sharedProvider) Close() error { return nil }
+
+type serverConfig struct {
+	dataDir     string
+	listen      string
+	unixSocket  string
+	token       string
+	showVersion bool
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	os.Exit(run(ctx, os.Args[1:], os.LookupEnv, os.Stdout, os.Stderr))
+}
+
+func parseArgs(args []string, lookupEnv func(string) (string, bool), errOut io.Writer) (serverConfig, int) {
+	fs := flag.NewFlagSet("agentic-board-server", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+
+	// Keep defaults empty so -h/--help usage NEVER displays environment secrets.
+	dataDir := fs.String("data-dir", "", "directory holding per-project board stores (required; env AGENTIC_BOARD_DATA_DIR)")
+	listen := fs.String("listen", "", "TCP listen address (e.g. 127.0.0.1:8080; env AGENTIC_BOARD_LISTEN)")
+	unixSock := fs.String("unix-socket", "", "Unix domain socket path, mode 0600 (env AGENTIC_BOARD_UNIX_SOCKET)")
+	token := fs.String("token", "", "optional bearer token, required for non-loopback --listen (env AGENTIC_BOARD_TOKEN)")
+	showVersion := fs.Bool("version", false, "print version and exit")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return serverConfig{}, 0
+		}
+		return serverConfig{}, 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(errOut, "error: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		return serverConfig{}, 2
+	}
+
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+
+	if *showVersion {
+		return serverConfig{showVersion: true}, -1
+	}
+
+	resolveStr := func(name, envKey, flagVal string) (val string, explicitlySet bool, err error) {
+		if visited[name] {
+			trimmed := strings.TrimSpace(flagVal)
+			if name != "token" && trimmed == "" {
+				return "", true, fmt.Errorf("--%s must not be empty", name)
+			}
+			return flagVal, true, nil
+		}
+		if envVal, ok := lookupEnv(envKey); ok {
+			trimmed := strings.TrimSpace(envVal)
+			if trimmed != "" {
+				return envVal, true, nil
+			}
+		}
+		return "", false, nil
+	}
+
+	var (
+		cfg             serverConfig
+		listenExplicit  bool
+		unixExplicit    bool
+		err             error
+	)
+	cfg.dataDir, _, err = resolveStr("data-dir", "AGENTIC_BOARD_DATA_DIR", *dataDir)
+	if err != nil {
+		fmt.Fprintf(errOut, "error: %v\n", err)
+		return serverConfig{}, 2
+	}
+	cfg.listen, listenExplicit, err = resolveStr("listen", "AGENTIC_BOARD_LISTEN", *listen)
+	if err != nil {
+		fmt.Fprintf(errOut, "error: %v\n", err)
+		return serverConfig{}, 2
+	}
+	cfg.unixSocket, unixExplicit, err = resolveStr("unix-socket", "AGENTIC_BOARD_UNIX_SOCKET", *unixSock)
+	if err != nil {
+		fmt.Fprintf(errOut, "error: %v\n", err)
+		return serverConfig{}, 2
+	}
+	cfg.token, _, err = resolveStr("token", "AGENTIC_BOARD_TOKEN", *token)
+	if err != nil {
+		fmt.Fprintf(errOut, "error: %v\n", err)
+		return serverConfig{}, 2
+	}
+
+	if strings.TrimSpace(cfg.dataDir) == "" {
+		fmt.Fprintln(errOut, "error: --data-dir (or AGENTIC_BOARD_DATA_DIR) is required")
+		return serverConfig{}, 2
+	}
+	if !listenExplicit && !unixExplicit {
+		cfg.listen = "127.0.0.1:8080"
+	}
+	return cfg, -1
+}
+
+type storePool struct {
+	absData  string
+	dataRoot *os.Root
+	mu       sync.Mutex
+	stores   map[string]*localfs.Store
+}
+
+func newStorePool(absData string) (*storePool, error) {
+	if err := os.MkdirAll(absData, 0700); err != nil {
+		return nil, err
+	}
+	canonical, err := filepath.EvalSymlinks(absData)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(canonical)
+	if err != nil {
+		return nil, err
+	}
+	return &storePool{
+		absData:  canonical,
+		dataRoot: root,
+		stores:   make(map[string]*localfs.Store),
+	}, nil
+}
+
+func (p *storePool) close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, s := range p.stores {
+		_ = s.Close()
+	}
+	clear(p.stores)
+	if p.dataRoot != nil {
+		_ = p.dataRoot.Close()
+	}
+}
+
+func (p *storePool) checkProjectDirSafe(projectID string, create bool) error {
+	linfo, err := p.dataRoot.Lstat(projectID)
+	if errors.Is(err, fs.ErrNotExist) {
+		if !create {
+			return model.NewError(model.CodeNotFound, "project not found")
+		}
+		return nil
+	}
+	if err != nil {
+		return model.WrapError(model.CodeStorageError, "stat project directory", err)
+	}
+	if !linfo.IsDir() {
+		return model.NewError(model.CodeStorageError, "project path is not a regular directory")
+	}
+	return nil
+}
+
+func (p *storePool) openProject(ctx context.Context, projectID string, create bool) (model.DataProvider, error) {
+	if !model.ValidProjectID(projectID) {
+		return nil, model.NewError(model.CodeInvalidRequest, "invalid project id")
+	}
+	p.mu.Lock()
+	if existing, ok := p.stores[projectID]; ok {
+		p.mu.Unlock()
+		if create {
+			return nil, model.NewError(model.CodeAlreadyExists, "project already exists")
+		}
+		return sharedProvider{existing}, nil
+	}
+	p.mu.Unlock()
+
+	if err := p.checkProjectDirSafe(projectID, create); err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(p.absData, projectID)
+	var (
+		s   *localfs.Store
+		err error
+	)
+	if create {
+		s, err = localfs.InitWithContext(ctx, dir, projectID)
+	} else {
+		s, err = localfs.OpenWithProject(ctx, dir, projectID)
+		if errors.Is(err, model.ErrInvalidRequest) {
+			// Route project ID vs manifest project mismatch is a server storage integrity refusal.
+			err = model.NewError(model.CodeStorageError, "project manifest identity mismatch")
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	p.mu.Lock()
+	if existing, ok := p.stores[projectID]; ok {
+		p.mu.Unlock()
+		_ = s.Close()
+		if create {
+			return nil, model.NewError(model.CodeAlreadyExists, "project already exists")
+		}
+		return sharedProvider{existing}, nil
+	}
+	p.stores[projectID] = s
+	p.mu.Unlock()
+	return sharedProvider{s}, nil
+}
+
+func (p *storePool) listProjects() ([]string, error) {
+	dir, err := p.dataRoot.Open(".")
+	if err != nil {
+		return nil, model.NewError(model.CodeStorageError, "cannot open data directory")
+	}
+	entries, readErr := dir.ReadDir(-1)
+	closeErr := dir.Close()
+	if errors.Join(readErr, closeErr) != nil {
+		return nil, model.NewError(model.CodeStorageError, "cannot read data directory")
+	}
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.Type()&fs.ModeSymlink != 0 || !e.IsDir() || !model.ValidProjectID(e.Name()) {
+			continue
+		}
+		sub, err := p.dataRoot.OpenRoot(e.Name())
+		if err != nil {
+			continue
+		}
+		fi, statErr := sub.Lstat("board.json")
+		_ = sub.Close()
+		if statErr == nil && fi.Mode().IsRegular() {
+			out = append(out, e.Name())
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func run(ctx context.Context, args []string, lookupEnv func(string) (string, bool), out, errOut io.Writer) int {
+	cfg, code := parseArgs(args, lookupEnv, errOut)
+	if code >= 0 {
+		return code
+	}
+	if cfg.showVersion {
+		fmt.Fprintf(out, "agentic-board-server %s\n", commit)
+		return 0
+	}
+	absData, err := filepath.Abs(cfg.dataDir)
+	if err != nil {
+		fmt.Fprintf(errOut, "error: invalid --data-dir: %v\n", err)
+		return 2
+	}
+	pool, err := newStorePool(absData)
+	if err != nil {
+		fmt.Fprintf(errOut, "error: initialize data-dir: %v\n", err)
+		return 1
+	}
+	defer pool.close()
+
+	srv, err := remote.NewServer(remote.ServerOptions{
+		OpenProject:  pool.openProject,
+		ListProjects: pool.listProjects,
+		Token:        cfg.token,
+		Commit:       commit,
+		ListenAddr:   strings.TrimSpace(cfg.listen),
+		UnixSocket:   strings.TrimSpace(cfg.unixSocket),
+	})
+	if err != nil {
+		fmt.Fprintf(errOut, "error: %v\n", err)
+		return model.ExitCode(err)
+	}
+	if err := srv.ListenAndServe(ctx); err != nil {
+		fmt.Fprintf(errOut, "error: %v\n", err)
+		return 1
+	}
+	return 0
+}

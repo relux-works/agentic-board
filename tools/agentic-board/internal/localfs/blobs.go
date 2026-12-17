@@ -1,0 +1,512 @@
+package localfs
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"slices"
+	"strings"
+
+	"github.com/relux-works/agentic-board/internal/model"
+)
+
+const blobsDirName = "blobs"
+
+type diskBlobs struct {
+	root *os.Root
+	hook fsHook
+}
+
+func (d diskBlobs) emit(event string) error {
+	if d.hook != nil {
+		return d.hook(event)
+	}
+	return nil
+}
+
+func openExistingRegular(root *os.Root, name string, flags int, errCode string) (*os.File, fs.FileInfo, error) {
+	linfo, err := root.Lstat(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, nil, model.NewError(errCode, "unsafe non-regular path: "+name)
+	}
+	f, err := root.OpenFile(name, flags|openNoFollowFlags, 0)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil, err
+		}
+		return nil, nil, model.WrapError(errCode, "cannot safely open "+name, err)
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, model.WrapError(errCode, "cannot stat opened "+name, err)
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+		_ = f.Close()
+		return nil, nil, model.NewError(errCode, "path identity changed or is non-regular: "+name)
+	}
+	return f, finfo, nil
+}
+
+func createExclusiveRegular(root *os.Root, name string, flags int, mode os.FileMode, errCode string) (*os.File, error) {
+	f, err := root.OpenFile(name, flags|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return nil, err
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		_ = root.Remove(name)
+		return nil, model.WrapError(errCode, "cannot stat created "+name, err)
+	}
+	if !finfo.Mode().IsRegular() {
+		_ = f.Close()
+		_ = root.Remove(name)
+		return nil, model.NewError(errCode, "created path is not a regular file: "+name)
+	}
+	return f, nil
+}
+
+func openSubdirSafe(root *os.Root, name string, create bool, errCode string) (*os.Root, error) {
+	linfo, err := root.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) && create {
+		if mkErr := root.Mkdir(name, 0700); mkErr != nil && !errors.Is(mkErr, fs.ErrExist) {
+			return nil, model.WrapError(errCode, "create directory "+name, mkErr)
+		}
+		linfo, err = root.Lstat(name)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !linfo.IsDir() {
+		return nil, model.NewError(errCode, "unsafe non-directory path: "+name)
+	}
+	sub, err := root.OpenRoot(name)
+	if err != nil {
+		return nil, model.WrapError(errCode, "open directory "+name, err)
+	}
+	sinfo, err := sub.Stat(".")
+	if err != nil || !os.SameFile(linfo, sinfo) {
+		_ = sub.Close()
+		return nil, model.NewError(errCode, "directory identity changed: "+name)
+	}
+	return sub, nil
+}
+
+func syncRootDir(root *os.Root) error {
+	f, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil && !isIgnorableDirSyncErr(syncErr) {
+		return syncErr
+	}
+	return closeErr
+}
+
+func syncDirPath(path string) error {
+	f, err := openParentDirForSync(path)
+	if err != nil {
+		if isIgnorableDirSyncErr(err) {
+			return nil
+		}
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil && !isIgnorableDirSyncErr(syncErr) {
+		return syncErr
+	}
+	return closeErr
+}
+
+func readBoundedRegular(root *os.Root, name string, limit int64, errCode string) ([]byte, error) {
+	f, _, err := openExistingRegular(root, name, os.O_RDONLY, errCode)
+	if err != nil {
+		return nil, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, limit+1))
+	closeErr := f.Close()
+	if readErr != nil {
+		return nil, model.WrapError(errCode, "read "+name, readErr)
+	}
+	if closeErr != nil {
+		return nil, model.WrapError(errCode, "close "+name, closeErr)
+	}
+	if int64(len(data)) > limit {
+		return nil, model.NewError(errCode, name+" exceeds maximum size")
+	}
+	return data, nil
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func (d diskBlobs) ReadBlob(ctx context.Context, sha string) (io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !model.ValidSHA256(sha) {
+		return nil, model.NewError(model.CodeInvalidResource, "invalid blob digest key")
+	}
+	blobs, err := openSubdirSafe(d.root, blobsDirName, false, model.CodeInvalidResource)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, model.NewError(model.CodeNotFound, "blob missing: "+sha)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer blobs.Close()
+	f, _, err := openExistingRegular(blobs, sha, os.O_RDONLY, model.CodeInvalidResource)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, model.NewError(model.CodeNotFound, "blob missing: "+sha)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+type stagedBlobs struct {
+	blobs map[string][]byte
+}
+
+func (s *stagedBlobs) StageBlob(sha string, data []byte) error {
+	if !model.ValidSHA256(sha) {
+		return model.NewError(model.CodeInvalidResource, "invalid staged blob digest")
+	}
+	if int64(len(data)) > model.MaxResourceBytes {
+		return model.NewError(model.CodePayloadTooLarge, "blob exceeds size limit")
+	}
+	if sha256Hex(data) != sha {
+		return model.NewError(model.CodeInvalidResource, "staged blob digest mismatch")
+	}
+	if s.blobs == nil {
+		s.blobs = make(map[string][]byte)
+	}
+	s.blobs[sha] = data
+	return nil
+}
+
+// collectReferencedDigests extracts the set of SHA-256 digests referenced by
+// all file resources in state.
+func collectReferencedDigests(s *model.BoardState) map[string]int64 {
+	refs := make(map[string]int64)
+	for _, el := range s.Elements {
+		for _, r := range el.Resources {
+			if r.Kind == model.ResourceKindFile {
+				refs[r.SHA256] = r.Size
+			}
+		}
+	}
+	return refs
+}
+
+// publishBlobs ensures every digest referenced by nextState exists durably in
+// blobs/<sha256> and executes a mandatory blobs/ directory sync whenever any
+// blob is newly published or reused.
+func (d diskBlobs) publishBlobs(refs map[string]int64, staged map[string][]byte) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	blobs, err := openSubdirSafe(d.root, blobsDirName, true, model.CodeInvalidResource)
+	if err != nil {
+		return err
+	}
+	defer blobs.Close()
+
+	digests := make([]string, 0, len(refs))
+	for sha := range refs {
+		digests = append(digests, sha)
+	}
+	slices.Sort(digests)
+
+	for _, sha := range digests {
+		if !model.ValidSHA256(sha) {
+			return model.NewError(model.CodeInvalidResource, "invalid blob digest: "+sha)
+		}
+		wantSize := refs[sha]
+		existing, err := readBoundedRegular(blobs, sha, model.MaxResourceBytes, model.CodeInvalidResource)
+		if err == nil {
+			if int64(len(existing)) != wantSize || sha256Hex(existing) != sha {
+				return model.NewError(model.CodeStorageError, "existing blob corrupt: "+sha)
+			}
+			continue
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		data, ok := staged[sha]
+		if !ok {
+			return model.NewError(model.CodeStorageError, "missing staged payload for blob: "+sha)
+		}
+		if err := d.writeBlobFile(blobs, sha, data); err != nil {
+			return err
+		}
+	}
+	if err := d.emit("blobs_dir_sync"); err != nil {
+		return model.WrapError(model.CodeStorageError, "sync blobs directory", err)
+	}
+	if err := syncRootDir(blobs); err != nil {
+		return model.WrapError(model.CodeStorageError, "sync blobs directory", err)
+	}
+	return nil
+}
+
+func (d diskBlobs) writeBlobFile(blobs *os.Root, sha string, data []byte) error {
+	temp := ".tmp-" + rand.Text()
+	f, err := createExclusiveRegular(blobs, temp, os.O_WRONLY, 0600, model.CodeStorageError)
+	if err != nil {
+		return model.WrapError(model.CodeStorageError, "create temp blob", err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = blobs.Remove(temp)
+		}
+	}()
+	if err := d.emit("blob_write"); err != nil {
+		_ = f.Close()
+		return model.WrapError(model.CodeStorageError, "write temp blob", err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return model.WrapError(model.CodeStorageError, "write temp blob", err)
+	}
+	if err := d.emit("blob_sync"); err != nil {
+		_ = f.Close()
+		return model.WrapError(model.CodeStorageError, "sync temp blob", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return model.WrapError(model.CodeStorageError, "sync temp blob", err)
+	}
+	if err := d.emit("blob_close"); err != nil {
+		_ = f.Close()
+		return model.WrapError(model.CodeStorageError, "close temp blob", err)
+	}
+	if err := f.Close(); err != nil {
+		return model.WrapError(model.CodeStorageError, "close temp blob", err)
+	}
+	if err := d.emit("blob_rename"); err != nil {
+		return model.WrapError(model.CodeStorageError, "rename temp blob", err)
+	}
+	if err := blobs.Rename(temp, sha); err != nil {
+		return model.WrapError(model.CodeStorageError, "rename temp blob", err)
+	}
+	cleanup = false
+	return nil
+}
+
+// verifyCompleteness validates the full committed BoardState structure,
+// verifies every referenced file blob on disk (no-symlink regular file, exact
+// size, exact SHA-256), and enumerates blobs/ cleanly before any GC retirement.
+func (d diskBlobs) verifyCompleteness(s *model.BoardState) (refs map[string]int64, blobEntries []string, err error) {
+	if err := model.ValidateBoardStateStructure(s); err != nil {
+		return nil, nil, err
+	}
+	if err := d.emit("completeness_verify"); err != nil {
+		return nil, nil, model.WrapError(model.CodeStorageError, "completeness verification failed", err)
+	}
+	refs = collectReferencedDigests(s)
+	blobs, err := openSubdirSafe(d.root, blobsDirName, false, model.CodeStorageError)
+	if errors.Is(err, fs.ErrNotExist) {
+		if len(refs) > 0 {
+			return nil, nil, model.NewError(model.CodeStorageError, "blobs directory missing for referenced resources")
+		}
+		return refs, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	defer blobs.Close()
+
+	digests := make([]string, 0, len(refs))
+	for sha := range refs {
+		digests = append(digests, sha)
+	}
+	slices.Sort(digests)
+	for _, sha := range digests {
+		data, err := readBoundedRegular(blobs, sha, model.MaxResourceBytes, model.CodeStorageError)
+		if err != nil {
+			return nil, nil, model.WrapError(model.CodeStorageError, "missing or unreadable sibling blob: "+sha, err)
+		}
+		if int64(len(data)) != refs[sha] || sha256Hex(data) != sha {
+			return nil, nil, model.NewError(model.CodeStorageError, "corrupt sibling blob: "+sha)
+		}
+	}
+	if err := d.emit("blobs_enumerate"); err != nil {
+		return nil, nil, model.WrapError(model.CodeStorageError, "enumerate blobs directory", err)
+	}
+	dir, err := blobs.Open(".")
+	if err != nil {
+		return nil, nil, model.WrapError(model.CodeStorageError, "open blobs directory for enumeration", err)
+	}
+	blobEntries, readErr := dir.Readdirnames(-1)
+	closeErr := dir.Close()
+	if err := errors.Join(readErr, closeErr); err != nil {
+		return nil, nil, model.WrapError(model.CodeStorageError, "enumerate blobs directory", err)
+	}
+	slices.Sort(blobEntries)
+	return refs, blobEntries, nil
+}
+
+// retireOrphans removes unreferenced regular files in blobs/ and stray
+// .board-* temp files in the store root strictly after durability and
+// completeness verification succeeded.
+func (d diskBlobs) retireOrphans(refs map[string]int64, blobEntries []string) error {
+	var firstErr error
+	blobsRemoved := false
+	if len(blobEntries) > 0 {
+		blobs, err := openSubdirSafe(d.root, blobsDirName, false, model.CodeStorageError)
+		if err != nil {
+			return err
+		}
+		defer blobs.Close()
+		for _, name := range blobEntries {
+			if _, keep := refs[name]; keep {
+				continue
+			}
+			linfo, err := blobs.Lstat(name)
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			if !linfo.Mode().IsRegular() {
+				continue
+			}
+			if err := d.emit("gc_unlink"); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			if err := blobs.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			blobsRemoved = true
+		}
+		if blobsRemoved {
+			if err := d.emit("gc_dir_sync"); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+			} else if err := syncRootDir(blobs); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+
+	rootDir, err := d.root.Open(".")
+	if err != nil {
+		if firstErr == nil {
+			firstErr = err
+		}
+		return firstErr
+	}
+	rootEntries, readErr := rootDir.Readdirnames(-1)
+	closeErr := rootDir.Close()
+	if err := errors.Join(readErr, closeErr); err != nil {
+		if firstErr == nil {
+			firstErr = err
+		}
+		return firstErr
+	}
+	slices.Sort(rootEntries)
+	rootRemoved := false
+	for _, name := range rootEntries {
+		if !strings.HasPrefix(name, ".board-") {
+			continue
+		}
+		linfo, err := d.root.Lstat(name)
+		if err != nil || !linfo.Mode().IsRegular() {
+			continue
+		}
+		if err := d.emit("gc_unlink"); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if err := d.root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		rootRemoved = true
+	}
+	if rootRemoved {
+		if err := d.emit("gc_dir_sync"); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else if err := syncRootDir(d.root); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// hasOrphanCandidates reports whether any stray .board-* temp file or any
+// unreferenced blob entry exists in the store (independently of .tmp-* presence).
+func (d diskBlobs) hasOrphanCandidates(s *model.BoardState) (bool, error) {
+	refs := collectReferencedDigests(s)
+	rootDir, err := d.root.Open(".")
+	if err != nil {
+		return false, err
+	}
+	rootEntries, rErr := rootDir.Readdirnames(-1)
+	cErr := rootDir.Close()
+	if err := errors.Join(rErr, cErr); err != nil {
+		return false, err
+	}
+	for _, name := range rootEntries {
+		if strings.HasPrefix(name, ".board-") {
+			return true, nil
+		}
+	}
+	blobs, err := openSubdirSafe(d.root, blobsDirName, false, model.CodeStorageError)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer blobs.Close()
+	bDir, err := blobs.Open(".")
+	if err != nil {
+		return false, err
+	}
+	bEntries, brErr := bDir.Readdirnames(-1)
+	bcErr := bDir.Close()
+	if err := errors.Join(brErr, bcErr); err != nil {
+		return false, err
+	}
+	for _, name := range bEntries {
+		if _, keep := refs[name]; !keep {
+			return true, nil
+		}
+	}
+	return false, nil
+}
