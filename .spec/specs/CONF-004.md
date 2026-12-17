@@ -1,6 +1,6 @@
 <!-- axiloom-spec-sync: key=CONF-004 type=conformance state=accepted rev_no=2 rev_id=rev_vk4kak2nkls2z25jecw3oeb55m -->
 
-> **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_vk4kak2nkls2z25jecw3oeb55m`)
+> **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r2` (`rev_vk4kak2nkls2z25jecw3oeb55m`)
 > **Grounded On:** [SPEC-005](./SPEC-005.md)
 
 # CONF-004: CLI & Haligward v8 Skill Executable Conformance Suite

@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=SPEC-005 type=spec state=accepted rev_no=2 rev_id=rev_c6cdgmjyzhe5dp3apns3push5u -->
+<!-- axiloom-spec-sync: key=SPEC-005 type=spec state=accepted rev_no=3 rev_id=rev_wt4dgeskpddixxdbm5745yoas4 -->
 
-> **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_c6cdgmjyzhe5dp3apns3push5u`)
+> **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_wt4dgeskpddixxdbm5745yoas4`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 > **Supports:** [CONF-004](./CONF-004.md)
 
@@ -71,11 +71,11 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", and "MAY" in th
 ```text
 os.Args[1:]
   -> parse(): single-pass flag/positional split honoring `--` & exact `--`/`-o`/`-h`
-  -> help short-circuit (exit 0) | --if-match validation (exit 2) | arity check (exit 2)
+  -> help short-circuit (exit 0) | --if-match validation (exit 2) | arity & command flag presence/choice/exclusivity validation (exit 2, ZERO discovery/provider calls)
   -> local-only short-circuits: `version` (without --remote), `init`
   -> target(): --store > AGENTIC_BOARD_STORE > Discover(cwd); --project > AGENTIC_BOARD_PROJECT > discovered
-  -> open(): LocalProvider (localfs.Open) or RemoteProvider (remote.NewClient)
-  -> execute(): validate flags & presence -> invoke DataProvider -> format JSON or sanitized text
+  -> open(): LocalProvider (localfs.Open) or RemoteProvider (remote.NewClient); for local store with explicit project selection, verify info.Project == project BEFORE executing any mutation (exit 2 on mismatch)
+  -> execute(): invoke DataProvider -> format JSON or sanitized text
   -> closeProvider(): propagate Close error if command succeeded -> map to ExitCode (0|1|2|3|4)
 ```
 

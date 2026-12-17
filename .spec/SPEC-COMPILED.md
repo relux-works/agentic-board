@@ -1,7 +1,7 @@
 # Agentic Board — Unified Compiled Specification
 
 - **Project ID:** `proj_sengezwgd2gov3hi5bu5qx3d2e`
-- **Board Sequence (`board_seq`):** `168`
+- **Board Sequence (`board_seq`):** `170`
 - **Published Nodes:** `9` (`8` support edges)
 
 ## Table of Contents
@@ -406,7 +406,7 @@ Incoming HTTP Request
 
 ### SPEC-005: CLI & Haligward v8 Skill Contract
 
-- **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r2` (`rev_c6cdgmjyzhe5dp3apns3push5u`)
+- **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r3` (`rev_wt4dgeskpddixxdbm5745yoas4`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `CONF-004`
 
@@ -477,11 +477,11 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", and "MAY" in th
 ```text
 os.Args[1:]
   -> parse(): single-pass flag/positional split honoring `--` & exact `--`/`-o`/`-h`
-  -> help short-circuit (exit 0) | --if-match validation (exit 2) | arity check (exit 2)
+  -> help short-circuit (exit 0) | --if-match validation (exit 2) | arity & command flag presence/choice/exclusivity validation (exit 2, ZERO discovery/provider calls)
   -> local-only short-circuits: `version` (without --remote), `init`
   -> target(): --store > AGENTIC_BOARD_STORE > Discover(cwd); --project > AGENTIC_BOARD_PROJECT > discovered
-  -> open(): LocalProvider (localfs.Open) or RemoteProvider (remote.NewClient)
-  -> execute(): validate flags & presence -> invoke DataProvider -> format JSON or sanitized text
+  -> open(): LocalProvider (localfs.Open) or RemoteProvider (remote.NewClient); for local store with explicit project selection, verify info.Project == project BEFORE executing any mutation (exit 2 on mismatch)
+  -> execute(): invoke DataProvider -> format JSON or sanitized text
   -> closeProvider(): propagate Close error if command succeeded -> map to ExitCode (0|1|2|3|4)
 ```
 
@@ -667,7 +667,7 @@ os.Args[1:]
 
 ### CONF-004: CLI & Haligward v8 Skill Executable Conformance Suite
 
-- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r2` (`rev_vk4kak2nkls2z25jecw3oeb55m`)
+- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r2` (`rev_vk4kak2nkls2z25jecw3oeb55m`)
 - **Grounded On:** `SPEC-005`
 
 # CONF-004: CLI & Haligward v8 Skill Executable Conformance Suite
