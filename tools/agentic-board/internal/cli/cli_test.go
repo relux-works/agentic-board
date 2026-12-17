@@ -302,8 +302,8 @@ func TestInvalidProjectPreDiscoveryAndShowRevisionChurn(t *testing.T) {
 	if code, _, errStr := runCLI(t, dir, nil, "", "init", "--project", "capcli"); code != 0 {
 		t.Fatalf("init capcli: %s", errStr)
 	}
-	blob1 := bytes.Repeat([]byte("a"), (7<<20)+1) // base64 "==" padding
-	blob2 := bytes.Repeat([]byte("b"), (8<<20)+2) // base64 "=" padding
+	blob1 := bytes.Repeat([]byte("a"), (7<<20)+1) // mod 3 == 2 -> base64 "=" padding
+	blob2 := bytes.Repeat([]byte("b"), (8<<20)+2) // mod 3 == 1 -> base64 "==" padding
 	sum1 := sha256.Sum256(blob1)
 	sum2 := sha256.Sum256(blob2)
 	makeSnapJSON := func(target int) []byte {
@@ -360,14 +360,14 @@ func TestInvalidProjectPreDiscoveryAndShowRevisionChurn(t *testing.T) {
 
 func FuzzCLIParse(f *testing.F) {
 	f.Add("--if-match", "rev-1", "list", "--type", "task")
-	f.Add("--if-match=bad", "", "list", "", "")
-	f.Add("---bad", "", "update", "TASK-001", "--title=")
+	f.Add("--if-match=bad", "info", "", "", "")
+	f.Add("---bad", "update", "TASK-001", "--title=", "")
 	f.Add("--", "-not-a-flag", "show", "TASK-001", "")
 	f.Fuzz(func(t *testing.T, a, b, c, d, e string) {
 		args := []string{a, b, c, d, e}
-		runOnce := func() (int, int, int, int, int) {
+		runOnce := func() (int, int, int, int, int, int) {
 			var out, errOut bytes.Buffer
-			var disc, openL, openR int
+			var disc, initL, openL, openR int
 			code := cli.Run(context.Background(), args, cli.Options{
 				CWD: t.TempDir(),
 				Env: func(string) string { return "" },
@@ -375,6 +375,10 @@ func FuzzCLIParse(f *testing.F) {
 				Discover: func(string) (cli.Discovery, error) {
 					disc++
 					return cli.Discovery{}, model.NewError(model.CodeInvalidRequest, "no board")
+				},
+				InitLocal: func(string, string) (model.DataProvider, error) {
+					initL++
+					return nil, model.NewError(model.CodeUnavailable, "stub")
 				},
 				OpenLocal: func(string) (model.DataProvider, error) {
 					openL++
@@ -385,12 +389,12 @@ func FuzzCLIParse(f *testing.F) {
 					return nil, model.NewError(model.CodeUnavailable, "stub")
 				},
 			})
-			return code, disc, openL, openR, out.Len() + errOut.Len()
+			return code, disc, initL, openL, openR, out.Len() + errOut.Len()
 		}
-		code, disc, openL, openR, diagLen := runOnce()
-		code2, disc2, openL2, openR2, _ := runOnce()
-		if code != code2 || disc != disc2 || openL != openL2 || openR != openR2 {
-			t.Fatalf("non-deterministic CLI run (%d,%d,%d,%d) vs (%d,%d,%d,%d) for %q", code, disc, openL, openR, code2, disc2, openL2, openR2, args)
+		code, disc, initL, openL, openR, diagLen := runOnce()
+		code2, disc2, initL2, openL2, openR2, _ := runOnce()
+		if code != code2 || disc != disc2 || initL != initL2 || openL != openL2 || openR != openR2 {
+			t.Fatalf("non-deterministic CLI run (%d,%d,%d,%d,%d) vs (%d,%d,%d,%d,%d) for %q", code, disc, initL, openL, openR, code2, disc2, initL2, openL2, openR2, args)
 		}
 		if code < 0 || code > 4 {
 			t.Fatalf("invalid CLI exit code %d for args %q", code, args)
@@ -398,7 +402,8 @@ func FuzzCLIParse(f *testing.F) {
 		if code != 0 && diagLen == 0 {
 			t.Fatalf("non-zero exit %d produced empty diagnostics for args %q", code, args)
 		}
-		// Pre-open malformed global flags MUST fail exit 2 with 0 discovery/open calls unless -h/--help appears before --.
+		// Independent value-aware global flag prefix check: leading malformed global flags
+		// (before any subcommand and absent -h/--help) MUST fail exit 2 with 0 discovery/init/open calls!
 		hasHelp := false
 		for _, tok := range args {
 			if tok == "-h" || tok == "--help" {
@@ -410,20 +415,99 @@ func FuzzCLIParse(f *testing.F) {
 			}
 		}
 		if !hasHelp {
-			for i, tok := range args {
+			valueFlags := map[string]bool{"--store": true, "--project": true, "--token": true, "--author": true, "--if-match": true}
+			var badStore, badProject, badIfMatch bool
+			var hasCmd bool
+			cmdIdx := len(args)
+			for i := 0; i < len(args); i++ {
+				tok := args[i]
 				if tok == "--" {
 					break
 				}
-				if tok == "--store=" || tok == "--project=" || strings.HasPrefix(tok, "---") ||
-					tok == "--if-match=" || tok == `--if-match="1"` ||
-					(tok == "--if-match" && i+1 < len(args) && (args[i+1] == "" || args[i+1] == "bad")) {
-					if code != 2 || disc != 0 || openL != 0 || openR != 0 {
-						t.Fatalf("pre-open malformed flag %q in %q: code=%d disc=%d openL=%d openR=%d", tok, args, code, disc, openL, openR)
+				if !strings.HasPrefix(tok, "-") || tok == "-" {
+					if tok != "" {
+						hasCmd = true
+						cmdIdx = i
+					}
+					break // reached subcommand
+				}
+				if strings.HasPrefix(tok, "---") {
+					// ---flag fails immediately in parse() even without a subcommand!
+					if code != 2 || disc != 0 || initL != 0 || openL != 0 || openR != 0 {
+						t.Fatalf("leading malformed flag %q in %q: code=%d disc=%d initL=%d openL=%d openR=%d", tok, args, code, disc, initL, openL, openR)
+					}
+					break
+				}
+				if name, val, hasEq := strings.Cut(tok, "="); hasEq {
+					switch name {
+					case "--store":
+						badStore = strings.TrimSpace(val) == ""
+					case "--project":
+						badProject = strings.TrimSpace(val) == "" || !model.ValidProjectID(val)
+					case "--if-match":
+						_, ok := parseStrictRevCheck(val)
+						badIfMatch = !ok
+					}
+					continue
+				}
+				if valueFlags[tok] {
+					if i+1 >= len(args) {
+						if code != 2 || disc != 0 || initL != 0 || openL != 0 || openR != 0 {
+							t.Fatalf("missing value for %q in %q: code=%d", tok, args, code)
+						}
+						break
+					}
+					val := args[i+1]
+					i++
+					switch tok {
+					case "--store":
+						badStore = strings.TrimSpace(val) == ""
+					case "--project":
+						badProject = strings.TrimSpace(val) == "" || !model.ValidProjectID(val)
+					case "--if-match":
+						_, ok := parseStrictRevCheck(val)
+						badIfMatch = !ok
 					}
 				}
 			}
+			laterOverride := false
+			for _, rem := range args[min(cmdIdx+1, len(args)):] {
+				if strings.HasPrefix(rem, "--store") || strings.HasPrefix(rem, "--project") || strings.HasPrefix(rem, "--if-match") {
+					laterOverride = true
+					break
+				}
+			}
+			if hasCmd && !laterOverride && (badStore || badProject || badIfMatch) && (code != 2 || disc != 0 || initL != 0 || openL != 0 || openR != 0) {
+				t.Fatalf("leading malformed global flag with subcommand in %q: code=%d disc=%d initL=%d openL=%d openR=%d", args, code, disc, initL, openL, openR)
+			}
 		}
 	})
+}
+
+func parseStrictRevCheck(raw string) (uint64, bool) {
+	s := raw
+	if strings.HasPrefix(s, `"`) || strings.HasSuffix(s, `"`) {
+		if !strings.HasPrefix(s, `"rev-`) || !strings.HasSuffix(s, `"`) {
+			return 0, false
+		}
+		s = s[1 : len(s)-1]
+	}
+	s = strings.TrimPrefix(s, "rev-")
+	if len(s) == 0 {
+		return 0, false
+	}
+	var n uint64
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+		d := uint64(s[i] - '0')
+		if n > (^uint64(0)-d)/10 {
+			return 0, false
+		}
+		n = n*10 + d
+	}
+	return n, true
 }
 
 // --- Targeted Mutation Gate Tests (CONF-004 V1/V2) ---

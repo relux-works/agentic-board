@@ -255,20 +255,70 @@ func TestDecodeStrictJSONObjectScannerEdges(t *testing.T) {
 	if okDst.Title != `a\"b\\` || string(okDst.Blobs["TASK-001/a"]) != "abc" {
 		t.Fatalf("unexpected decoded payload: %+v", okDst)
 	}
-	// Unicode-escaped duplicate keys, duplicate case-sensitive blob keys, trailing comma, trailing token, and >64 nesting MUST fail.
-	deep := strings.Repeat(`{"a":`, 65) + `1` + strings.Repeat(`}`, 65)
+	// Invalid UTF-8 in string value or map key, Unicode-escaped duplicate keys,
+	// duplicate case-sensitive blob keys, trailing comma, trailing token MUST fail.
 	for _, raw := range []string{
+		"{\"type\":\"task\",\"title\":\"bad\xff\"}",
+		"{\"type\":\"task\",\"blobs\":{\"bad\xff\":\"YQ==\"}}",
 		`{"type":"task","\u0074ype":"bug"}`,
 		`{"type":"task","blobs":{"A":"YQ==","A":"Yg=="}}`,
 		`{"type":"task",}`,
 		`{"type":"task"} {}`,
 		`{"type":"task","title":"unterminated`,
-		deep,
 	} {
 		var dst payload
 		if err := DecodeStrictJSONObject([]byte(raw), &dst, map[string]bool{"blobs": true}); !errors.Is(err, ErrInvalidRequest) {
 			t.Fatalf("invalid strict JSON %q = %v, want ErrInvalidRequest", raw, err)
 		}
+	}
+	// Non-vacuous nesting depth boundary test using map[string]any (no unknown-field masking):
+	// depth 60 objects & arrays succeed, while depth 65 objects & arrays fail!
+	okObj := strings.Repeat(`{"a":`, 60) + `1` + strings.Repeat(`}`, 60)
+	overObj := strings.Repeat(`{"a":`, 65) + `1` + strings.Repeat(`}`, 65)
+	okArr := `{"a":` + strings.Repeat(`[`, 60) + `1` + strings.Repeat(`]`, 60) + `}`
+	overArr := `{"a":` + strings.Repeat(`[`, 65) + `1` + strings.Repeat(`]`, 65) + `}`
+	var anyDst map[string]any
+	if err := DecodeStrictJSONObject([]byte(okObj), &anyDst, nil); err != nil {
+		t.Fatalf("valid depth-60 object rejected: %v", err)
+	}
+	anyDst = nil
+	if err := DecodeStrictJSONObject([]byte(okArr), &anyDst, nil); err != nil {
+		t.Fatalf("valid depth-60 array rejected: %v", err)
+	}
+	anyDst = nil
+	if err := DecodeStrictJSONObject([]byte(overObj), &anyDst, nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("depth-65 object = %v, want ErrInvalidRequest", err)
+	}
+	anyDst = nil
+	if err := DecodeStrictJSONObject([]byte(overArr), &anyDst, nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("depth-65 array = %v, want ErrInvalidRequest", err)
+	}
+}
+
+func TestMutKill_Model_StrictJSONUTF8(t *testing.T) {
+	var dst struct {
+		Title string `json:"title"`
+	}
+	if err := DecodeStrictJSONObject([]byte("{\"title\":\"bad\xff\"}"), &dst, nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("MUTATION_KILL:model-strict-json-utf8 invalid UTF-8 byte accepted: %v", err)
+	}
+}
+
+func TestMutKill_Model_ExitCodeOK(t *testing.T) {
+	if code := ExitCode(nil); code != 0 {
+		t.Fatalf("MUTATION_KILL:model-exit-code-ok got %d, want 0", code)
+	}
+}
+
+func TestMutKill_Model_ExitCodeInternal(t *testing.T) {
+	if code := ExitCode(NewError(CodeStorageError, "io")); code != 1 {
+		t.Fatalf("MUTATION_KILL:model-exit-code-internal got %d, want 1", code)
+	}
+}
+
+func TestMutKill_Model_ExitCodeValidation(t *testing.T) {
+	if code := ExitCode(NewError(CodeInvalidRequest, "bad")); code != 2 {
+		t.Fatalf("MUTATION_KILL:model-exit-code-validation got %d, want 2", code)
 	}
 }
 

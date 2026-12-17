@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -139,7 +140,7 @@ func TestStorePoolContainmentSymlinkAndManifestIdentity(t *testing.T) {
 		t.Fatalf("manifest mismatch open = %v, want ErrStorageError", err)
 	}
 
-	projects, err := pool.listProjects()
+	projects, err := pool.listProjects(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,14 +253,25 @@ func TestStorePoolContainmentSymlinkAndManifestIdentity(t *testing.T) {
 	}
 	_ = cp.Close()
 
-	// Shutdown race: pause creator via afterInitHook, start pool.close() concurrently,
-	// release creator -> creator MUST exit cleanly with ErrUnavailable and pool MUST close with 0 leaked entries!
+	// Shutdown race: pause creator via afterInitHook, call pool.close() concurrently:
+	// pool.close() MUST NOT hang indefinitely while an op is active, late creator MUST
+	// exit cleanly with ErrUnavailable (0 leaked cache entries), and dataRoot MUST close
+	// once the last active op exits!
 	pool2, err := newStorePool(filepath.Join(t.TempDir(), "boards2"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Verify canceled context aborts listProjects cleanly.
+	cancCtx, canc := context.WithCancel(ctx)
+	canc()
+	if _, err := pool2.listProjects(cancCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("listProjects(canceled) = %v, want context.Canceled", err)
+	}
 	inHook := make(chan struct{})
 	releaseHook := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseHook) }) }
+	t.Cleanup(release)
 	pool2.afterInitHook = func(pid string) {
 		close(inHook)
 		<-releaseHook
@@ -277,26 +289,9 @@ func TestStorePoolContainmentSymlinkAndManifestIdentity(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for afterInitHook")
 	}
-	closeDone := make(chan struct{})
-	go func() {
-		pool2.close()
-		close(closeDone)
-	}()
-	// Wait deterministically until pool2.close() marks closed=true and blocks on activeOps!
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		pool2.mu.Lock()
-		isClosed := pool2.closed
-		pool2.mu.Unlock()
-		if isClosed {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for pool2.close() to set closed=true")
-		}
-		runtime.Gosched()
-	}
-	close(releaseHook)
+	// pool2.close() returns immediately without deadlocking on activeOps.
+	pool2.close()
+	release()
 	select {
 	case err := <-createRes:
 		if !errors.Is(err, model.ErrUnavailable) {
@@ -305,13 +300,19 @@ func TestStorePoolContainmentSymlinkAndManifestIdentity(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for creator during shutdown")
 	}
-	select {
-	case <-closeDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for pool2.close()")
-	}
-	if len(pool2.stores) != 0 {
-		t.Fatalf("closed pool retained %d entries", len(pool2.stores))
+	// Wait deterministically for endOp() to retire dataRoot.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		pool2.mu.Lock()
+		doneRoot := pool2.activeOps == 0 && pool2.dataRoot == nil && len(pool2.stores) == 0
+		pool2.mu.Unlock()
+		if doneRoot {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for pool2 dataRoot retirement after last active op")
+		}
+		runtime.Gosched()
 	}
 }
 

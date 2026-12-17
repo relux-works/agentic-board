@@ -1095,7 +1095,7 @@ func (e *Engine) dryRunEngine(ctx context.Context) (*domain.Engine, model.Revisi
 			e.curDryCountersAuth = true
 			return e.curDryEngine, info.Revision, nil
 		}
-		if !errors.Is(expErr, model.ErrPayloadTooLarge) && !errors.Is(expErr, model.ErrStorageError) {
+		if !errors.Is(expErr, model.ErrPayloadTooLarge) && !errors.Is(expErr, model.ErrStorageError) && !errors.Is(expErr, model.ErrNotFound) {
 			return nil, 0, expErr
 		}
 		// Degraded or >20 MiB blob board: fall back to List matching Info revision

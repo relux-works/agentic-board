@@ -166,7 +166,6 @@ type storePool struct {
 	absData       string
 	dataRoot      *os.Root
 	mu            sync.Mutex
-	cond          *sync.Cond
 	closed        bool
 	activeOps     int
 	stores        map[string]*cachedStore
@@ -185,13 +184,11 @@ func newStorePool(absData string) (*storePool, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &storePool{
+	return &storePool{
 		absData:  canonical,
 		dataRoot: root,
 		stores:   make(map[string]*cachedStore),
-	}
-	p.cond = sync.NewCond(&p.mu)
-	return p, nil
+	}, nil
 }
 
 func (p *storePool) beginOp() (*os.Root, error) {
@@ -205,33 +202,38 @@ func (p *storePool) beginOp() (*os.Root, error) {
 }
 
 func (p *storePool) endOp() {
+	var toClose *os.Root
 	p.mu.Lock()
 	p.activeOps--
-	if p.activeOps == 0 {
-		p.cond.Broadcast()
+	if p.closed && p.activeOps == 0 && p.dataRoot != nil {
+		toClose = p.dataRoot
+		p.dataRoot = nil
 	}
 	p.mu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
+	}
 }
 
 func (p *storePool) close() {
+	var toClose *os.Root
 	p.mu.Lock()
 	p.closed = true
-	for p.activeOps > 0 {
-		p.cond.Wait()
-	}
 	entries := make([]*cachedStore, 0, len(p.stores))
 	for _, e := range p.stores {
 		entries = append(entries, e)
 	}
 	clear(p.stores)
-	root := p.dataRoot
-	p.dataRoot = nil
+	if p.activeOps == 0 && p.dataRoot != nil {
+		toClose = p.dataRoot
+		p.dataRoot = nil
+	}
 	p.mu.Unlock()
 	for _, e := range entries {
 		e.release()
 	}
-	if root != nil {
-		_ = root.Close()
+	if toClose != nil {
+		_ = toClose.Close()
 	}
 }
 
@@ -359,7 +361,10 @@ func (p *storePool) openProject(ctx context.Context, projectID string, create bo
 	return &leasedProvider{DataProvider: entry.store, entry: entry}, nil
 }
 
-func (p *storePool) listProjects() ([]string, error) {
+func (p *storePool) listProjects(ctx context.Context) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	root, err := p.beginOp()
 	if err != nil {
 		return nil, err
@@ -369,25 +374,40 @@ func (p *storePool) listProjects() ([]string, error) {
 	if err != nil {
 		return nil, model.NewError(model.CodeStorageError, "cannot open data directory")
 	}
-	entries, readErr := dir.ReadDir(-1)
-	closeErr := dir.Close()
-	if errors.Join(readErr, closeErr) != nil {
-		return nil, model.NewError(model.CodeStorageError, "cannot read data directory")
+	defer dir.Close()
+	const batchSize = 128
+	var out []string
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		entries, readErr := dir.ReadDir(batchSize)
+		for _, e := range entries {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if e.Type()&fs.ModeSymlink != 0 || !e.IsDir() || !model.ValidProjectID(e.Name()) {
+				continue
+			}
+			sub, err := root.OpenRoot(e.Name())
+			if err != nil {
+				continue
+			}
+			fi, statErr := sub.Lstat("board.json")
+			_ = sub.Close()
+			if statErr == nil && fi.Mode().IsRegular() {
+				out = append(out, e.Name())
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return nil, model.NewError(model.CodeStorageError, "cannot read data directory")
+		}
 	}
-	out := make([]string, 0, len(entries))
-	for _, e := range entries {
-		if e.Type()&fs.ModeSymlink != 0 || !e.IsDir() || !model.ValidProjectID(e.Name()) {
-			continue
-		}
-		sub, err := root.OpenRoot(e.Name())
-		if err != nil {
-			continue
-		}
-		fi, statErr := sub.Lstat("board.json")
-		_ = sub.Close()
-		if statErr == nil && fi.Mode().IsRegular() {
-			out = append(out, e.Name())
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	sort.Strings(out)
 	return out, nil

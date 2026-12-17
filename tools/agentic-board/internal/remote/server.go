@@ -32,7 +32,7 @@ const (
 )
 
 type ProjectOpener func(ctx context.Context, projectID string, create bool) (model.DataProvider, error)
-type ProjectLister func() ([]string, error)
+type ProjectLister func(ctx context.Context) ([]string, error)
 
 type ServerOptions struct {
 	OpenProject       ProjectOpener
@@ -899,7 +899,7 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, model.NewError(model.CodeUnavailable, "project listing is unavailable"))
 		return
 	}
-	projects, err := s.opts.ListProjects()
+	projects, err := s.opts.ListProjects(r.Context())
 	if err != nil {
 		writeError(w, r, err)
 		return

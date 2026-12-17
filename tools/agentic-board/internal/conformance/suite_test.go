@@ -65,7 +65,7 @@ func startRemoteBackend(t *testing.T, project string, useUnix bool) model.DataPr
 			}
 			return localfs.OpenWithProject(ctx, dir, projectID)
 		},
-		ListProjects: func() ([]string, error) {
+		ListProjects: func(context.Context) ([]string, error) {
 			entries, err := os.ReadDir(dataRoot)
 			if err != nil {
 				return nil, err
@@ -198,8 +198,9 @@ func run22MethodTrace(t *testing.T, p model.DataProvider) traceResult {
 	}
 	tr.revisions = append(tr.revisions, getRev)
 	listed, listRev0, err := p.List(ctx, model.ListFilter{Repo: "backend"})
-	if err != nil || len(listed) != 3 || listRev0 != rev {
-		t.Fatalf("List backend = %d rev=%d want 3/%d err=%v", len(listed), listRev0, rev, err)
+	if err != nil || len(listed) != 3 || listRev0 != rev ||
+		listed[0].ID != epic.ID || listed[1].ID != story.ID || listed[2].ID != t1.ID {
+		t.Fatalf("List backend = %+v rev=%d want [%s %s %s]/%d err=%v", listed, listRev0, epic.ID, story.ID, t1.ID, rev, err)
 	}
 	tr.revisions = append(tr.revisions, listRev0)
 
@@ -342,8 +343,8 @@ func run22MethodTrace(t *testing.T, p model.DataProvider) traceResult {
 	tr.revisions = append(tr.revisions, rRev)
 	var readErr error
 	tr.resBytes, readErr = io.ReadAll(rc)
-	if closeErr := rc.Close(); readErr != nil || closeErr != nil {
-		t.Fatalf("ReadResource file read/close: read=%v close=%v", readErr, closeErr)
+	if closeErr := rc.Close(); readErr != nil || closeErr != nil || !bytes.Equal(tr.resBytes, payload) {
+		t.Fatalf("ReadResource file read/close: got=%q want=%q read=%v close=%v", tr.resBytes, payload, readErr, closeErr)
 	}
 
 	zMeta, zrc, zRev, err := p.ReadResource(ctx, t1.ID, "empty.bin")
@@ -352,8 +353,8 @@ func run22MethodTrace(t *testing.T, p model.DataProvider) traceResult {
 	}
 	tr.revisions = append(tr.revisions, zRev)
 	tr.resZeroBytes, readErr = io.ReadAll(zrc)
-	if closeErr := zrc.Close(); readErr != nil || closeErr != nil {
-		t.Fatalf("ReadResource 0-byte read/close: read=%v close=%v", readErr, closeErr)
+	if closeErr := zrc.Close(); readErr != nil || closeErr != nil || len(tr.resZeroBytes) != 0 {
+		t.Fatalf("ReadResource 0-byte read/close: len=%d read=%v close=%v", len(tr.resZeroBytes), readErr, closeErr)
 	}
 
 	lMeta, lrc, lRev, err := p.ReadResource(ctx, t1.ID, "spec-link")
@@ -425,9 +426,10 @@ func run22MethodTrace(t *testing.T, p model.DataProvider) traceResult {
 	}
 	tr.revisions = append(tr.revisions, newRev)
 	finalInfo, err := p.Info(ctx)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || finalInfo.Revision != newRev {
+		t.Fatalf("final Info = %+v wantRev=%d err=%v", finalInfo, newRev, err)
 	}
+	tr.revisions = append(tr.revisions, finalInfo.Revision)
 	tr.total = finalInfo.TotalElements
 	return tr
 }
@@ -637,20 +639,24 @@ func runAgentFacingAPITrace(t *testing.T, p model.DataProvider) agentParitySnaps
 	}
 	out.summaryJSON = string(b)
 
-	b, err = eng.Query(ctx, `distinct(status); count(type=task); frontier(); plan(active=true); diagnose(); resources(TASK-001)`, agentquery.HumanReadable)
+	b, err = eng.Query(ctx, `summary(); distinct(status); count(type=task); frontier(); plan(active=true); diagnose(); resources(TASK-001)`, agentquery.HumanReadable)
 	if err != nil {
 		t.Fatalf("batch read: err=%v out=%s", err, b)
 	}
 	var batchParts []json.RawMessage
-	if err := json.Unmarshal(b, &batchParts); err != nil || len(batchParts) != 6 {
-		t.Fatalf("batch read expected 6 JSON items, got len=%d err=%v out=%s", len(batchParts), err, b)
+	if err := json.Unmarshal(b, &batchParts); err != nil || len(batchParts) != 7 {
+		t.Fatalf("batch read expected 7 JSON items, got len=%d err=%v out=%s", len(batchParts), err, b)
+	}
+	var batchSum struct {
+		Project       string         `json:"project"`
+		Revision      model.Revision `json:"revision"`
+		TotalElements int            `json:"total_elements"`
 	}
 	var distVals []string
 	var countObj struct {
 		Count    int            `json:"count"`
 		Revision model.Revision `json:"revision"`
 	}
-	var frItems []map[string]any
 	var planWrap struct {
 		Revision model.Revision `json:"revision"`
 		Plan     model.Plan     `json:"plan"`
@@ -661,27 +667,30 @@ func runAgentFacingAPITrace(t *testing.T, p model.DataProvider) agentParitySnaps
 		Revision  model.Revision   `json:"revision"`
 		Resources []model.Resource `json:"resources"`
 	}
-	if err := json.Unmarshal(batchParts[0], &distVals); err != nil || !reflect.DeepEqual(distVals, []string{"open"}) {
-		t.Fatalf("batch[0] distinct(status) = %s err=%v", batchParts[0], err)
+	if err := json.Unmarshal(batchParts[0], &batchSum); err != nil || batchSum.Project != "agentparity" || batchSum.Revision != rev || batchSum.TotalElements != 3 {
+		t.Fatalf("batch[0] summary() = %s err=%v", batchParts[0], err)
 	}
-	if err := json.Unmarshal(batchParts[1], &countObj); err != nil || countObj.Count != 2 || countObj.Revision != rev {
-		t.Fatalf("batch[1] count(type=task) = %s err=%v", batchParts[1], err)
+	if err := json.Unmarshal(batchParts[1], &distVals); err != nil || !reflect.DeepEqual(distVals, []string{"open"}) {
+		t.Fatalf("batch[1] distinct(status) = %s err=%v", batchParts[1], err)
 	}
-	if err := json.Unmarshal(batchParts[2], &frItems); err != nil || len(frItems) != 0 {
-		t.Fatalf("batch[2] frontier() = %s err=%v", batchParts[2], err)
+	if err := json.Unmarshal(batchParts[2], &countObj); err != nil || countObj.Count != 2 || countObj.Revision != rev {
+		t.Fatalf("batch[2] count(type=task) = %s err=%v", batchParts[2], err)
 	}
-	if err := json.Unmarshal(batchParts[3], &planWrap); err != nil || planWrap.Revision != rev ||
+	if strings.TrimSpace(string(batchParts[3])) != "[]" {
+		t.Fatalf("batch[3] frontier() = %s, want non-null empty array []", batchParts[3])
+	}
+	if err := json.Unmarshal(batchParts[4], &planWrap); err != nil || planWrap.Revision != rev ||
 		!planWrap.Plan.Usable || planWrap.Plan.TotalPhases != 2 ||
 		!reflect.DeepEqual(planWrap.Plan.CriticalPath, []string{"TASK-001", "TASK-002"}) {
-		t.Fatalf("batch[3] plan(active=true) = %s err=%v", batchParts[3], err)
+		t.Fatalf("batch[4] plan(active=true) = %s err=%v", batchParts[4], err)
 	}
-	if err := json.Unmarshal(batchParts[4], &diagObj); err != nil || !diagObj.Healthy || diagObj.Revision != rev {
-		t.Fatalf("batch[4] diagnose() = %s err=%v", batchParts[4], err)
+	if err := json.Unmarshal(batchParts[5], &diagObj); err != nil || !diagObj.Healthy || diagObj.Revision != rev {
+		t.Fatalf("batch[5] diagnose() = %s err=%v", batchParts[5], err)
 	}
-	if err := json.Unmarshal(batchParts[5], &resWrap); err != nil || resWrap.ElementID != "TASK-001" ||
+	if err := json.Unmarshal(batchParts[6], &resWrap); err != nil || resWrap.ElementID != "TASK-001" ||
 		resWrap.Revision != rev || len(resWrap.Resources) != 1 ||
 		resWrap.Resources[0].Name != "spec.md" || resWrap.Resources[0].Kind != model.ResourceKindFile || resWrap.Resources[0].Size <= 0 {
-		t.Fatalf("batch[5] resources(TASK-001) = %s err=%v", batchParts[5], err)
+		t.Fatalf("batch[6] resources(TASK-001) = %s err=%v", batchParts[6], err)
 	}
 	out.batchRead = string(b)
 

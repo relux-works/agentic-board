@@ -370,6 +370,28 @@ func (d diskBlobs) writeBlobFile(blobs *os.Root, sha string, data []byte) error 
 	return nil
 }
 
+func readDirNamesCtx(ctx context.Context, dir *os.File) ([]string, error) {
+	const batchSize = 128
+	var out []string
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		chunk, err := dir.Readdirnames(batchSize)
+		out = append(out, chunk...)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // verifyCompleteness validates the full committed BoardState structure,
 // verifies every referenced file blob on disk (no-symlink regular file, exact
 // size, exact SHA-256), and enumerates blobs/ cleanly before any GC retirement.
@@ -419,8 +441,11 @@ func (d diskBlobs) verifyCompleteness(ctx context.Context, s *model.BoardState) 
 			return nil, nil, model.WrapError(model.CodeStorageError, "open blobs directory for enumeration", err)
 		}
 		var readErr error
-		blobEntries, readErr = dir.Readdirnames(-1)
+		blobEntries, readErr = readDirNamesCtx(ctx, dir)
 		closeErr := dir.Close()
+		if readErr != nil && (errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded)) {
+			return nil, nil, readErr
+		}
 		if err := errors.Join(readErr, closeErr); err != nil {
 			return nil, nil, model.WrapError(model.CodeStorageError, "enumerate blobs directory", err)
 		}
@@ -527,8 +552,11 @@ func (d diskBlobs) retireOrphans(ctx context.Context, refs map[string]int64, blo
 		}
 		return firstErr
 	}
-	rootEntries, readErr := rootDir.Readdirnames(-1)
+	rootEntries, readErr := readDirNamesCtx(ctx, rootDir)
 	closeErr := rootDir.Close()
+	if readErr != nil && (errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded)) {
+		return readErr
+	}
 	if err := errors.Join(readErr, closeErr); err != nil {
 		if firstErr == nil {
 			firstErr = err
@@ -594,8 +622,11 @@ func (d diskBlobs) hasOrphanCandidates(ctx context.Context, s *model.BoardState)
 	if err != nil {
 		return false, err
 	}
-	rootEntries, rErr := rootDir.Readdirnames(-1)
+	rootEntries, rErr := readDirNamesCtx(ctx, rootDir)
 	cErr := rootDir.Close()
+	if rErr != nil && (errors.Is(rErr, context.Canceled) || errors.Is(rErr, context.DeadlineExceeded)) {
+		return false, rErr
+	}
 	if err := errors.Join(rErr, cErr); err != nil {
 		return false, err
 	}
@@ -612,6 +643,9 @@ func (d diskBlobs) hasOrphanCandidates(ctx context.Context, s *model.BoardState)
 	}
 	blobs, err := openSubdirSafe(d.root, blobsDirName, false, model.CodeStorageError)
 	if errors.Is(err, fs.ErrNotExist) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
 		return false, nil
 	}
 	if err != nil {
@@ -622,8 +656,11 @@ func (d diskBlobs) hasOrphanCandidates(ctx context.Context, s *model.BoardState)
 	if err != nil {
 		return false, err
 	}
-	bEntries, brErr := bDir.Readdirnames(-1)
+	bEntries, brErr := readDirNamesCtx(ctx, bDir)
 	bcErr := bDir.Close()
+	if brErr != nil && (errors.Is(brErr, context.Canceled) || errors.Is(brErr, context.DeadlineExceeded)) {
+		return false, brErr
+	}
 	if err := errors.Join(brErr, bcErr); err != nil {
 		return false, err
 	}
@@ -634,6 +671,9 @@ func (d diskBlobs) hasOrphanCandidates(ctx context.Context, s *model.BoardState)
 		if _, keep := refs[name]; !keep {
 			return true, nil
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 	return false, nil
 }

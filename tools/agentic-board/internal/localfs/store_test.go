@@ -523,16 +523,33 @@ func TestLockWaitHonorsContextAndDefaultTimeout(t *testing.T) {
 		t.Fatalf("OpenWithContext under OS lock = %v, want context.DeadlineExceeded", err)
 	}
 	// Release OS lock while a waiter is blocked and verify the waiter progresses cleanly!
+	waitStarted := make(chan struct{})
 	waitDone := make(chan error, 1)
 	go func() {
+		close(waitStarted)
 		waitCtx, wCancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer wCancel()
 		_, err := s.Info(waitCtx)
 		waitDone <- err
 	}()
+	<-waitStarted
+	// Confirm the waiter does NOT finish prematurely while the subprocess holds the OS lock.
+	select {
+	case err := <-waitDone:
+		t.Fatalf("waiter returned while OS lock was still held: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
 	lockReleased = true
 	must(t, in.Close())
-	must(t, cmd.Wait())
+	cmdDone := make(chan error, 1)
+	go func() { cmdDone <- cmd.Wait() }()
+	select {
+	case err := <-cmdDone:
+		must(t, err)
+	case <-time.After(5 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("timed out waiting for lock-holder subprocess exit")
+	}
 	select {
 	case err := <-waitDone:
 		must(t, err)

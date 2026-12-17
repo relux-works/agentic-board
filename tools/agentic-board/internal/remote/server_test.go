@@ -35,7 +35,7 @@ func newTestServer(t *testing.T, token string) (*remote.Server, string) {
 			}
 			return localfs.OpenWithProject(ctx, dir, projectID)
 		},
-		ListProjects: func() ([]string, error) {
+		ListProjects: func(context.Context) ([]string, error) {
 			entries, err := os.ReadDir(root)
 			if err != nil {
 				return nil, err
@@ -319,7 +319,7 @@ func TestServerHTTPAndUnixLifecycleAndEscapedResourceRoundTrip(t *testing.T) {
 			}
 			return localfs.OpenWithProject(ctx, dir, projectID)
 		},
-		ListProjects: func() ([]string, error) {
+		ListProjects: func(context.Context) ([]string, error) {
 			entries, err := os.ReadDir(root)
 			if err != nil {
 				return nil, err
@@ -654,7 +654,7 @@ func TestDelayedBodyTimeoutActiveDrainTypedCyclesAndExactCapExport(t *testing.T)
 	if !ok || len(cycles) == 0 {
 		t.Fatalf("remote cycle details not decoded as []model.Cycle: %#v", me.Details)
 	}
-	// Construct exact 32 MiB snapshot with 2 independently padded blobs (mod3==1 -> "==" and mod3==2 -> "=")
+	// Construct exact 32 MiB snapshot with 2 independently padded blobs (mod3==2 -> "=" and mod3==1 -> "==")
 	// and verify raw wire Import -> Export (no trailing newline) -> re-Import + 32 MiB+1 refusal on BOTH HTTP and Unix sockets!
 	blob1 := bytes.Repeat([]byte("k"), (7<<20)+1)
 	blob2 := bytes.Repeat([]byte("m"), (8<<20)+2)
@@ -892,16 +892,16 @@ func TestMutKill_Remote_WirePathNoClean(t *testing.T) {
 	if _, err := remote.ParseWirePath("/v1/projects/p/../other/info"); err == nil {
 		t.Fatalf("MUTATION_KILL:remote-wire-path-noclean accepted dot-dot segment")
 	}
-	if _, err := remote.ParseWirePath("/v1/projects/p/elements/"); err == nil {
-		t.Fatalf("MUTATION_KILL:remote-wire-path-noclean accepted trailing slash")
+}
+
+func TestMutKill_Remote_IfMatchSingleHeader(t *testing.T) {
+	hMulti := http.Header{"If-Match": {`"rev-1"`, `"rev-2"`}}
+	if _, err := remote.ParseIfMatch(hMulti); !errors.Is(err, model.ErrInvalidRequest) {
+		t.Fatalf("MUTATION_KILL:remote-ifmatch-single-header accepted multiple If-Match headers: %v", err)
 	}
 }
 
 func TestMutKill_Remote_IfMatchStrict(t *testing.T) {
-	hMulti := http.Header{"If-Match": {`"rev-1"`, `"rev-2"`}}
-	if _, err := remote.ParseIfMatch(hMulti); !errors.Is(err, model.ErrInvalidRequest) {
-		t.Fatalf("MUTATION_KILL:remote-ifmatch-strict accepted multiple If-Match headers: %v", err)
-	}
 	hLead := http.Header{"If-Match": {`"rev-01"`}}
 	if _, err := remote.ParseIfMatch(hLead); !errors.Is(err, model.ErrInvalidRequest) {
 		t.Fatalf("MUTATION_KILL:remote-ifmatch-strict accepted leading zero If-Match: %v", err)

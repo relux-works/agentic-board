@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"unicode/utf8"
 )
 
 // DecodeStrictJSONObject validates that data encodes exactly one JSON object
@@ -14,6 +15,9 @@ import (
 // caseSensitiveMaps (such as "blobs") allow mixed case while still rejecting
 // exact duplicates.
 func DecodeStrictJSONObject(data []byte, dst any, caseSensitiveMaps map[string]bool) error {
+	if !utf8.Valid(data) {
+		return NewError(CodeInvalidRequest, "JSON input must be valid UTF-8")
+	}
 	if err := validateJSONObjectKeys(data, caseSensitiveMaps); err != nil {
 		return err
 	}

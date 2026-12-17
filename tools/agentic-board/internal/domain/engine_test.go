@@ -757,6 +757,18 @@ func TestMutKill_Domain_CycleRejected(t *testing.T) {
 	}
 }
 
+func TestMutKill_Domain_TarjanMultiNode(t *testing.T) {
+	e, m := fixture()
+	a := create(t, e, "task", "")
+	b := create(t, e, "task", "", a.ID)
+	m.state.Elements[0].BlockedBy = []string{b.ID}
+	diag, err := e.Diagnose(t.Context())
+	clean(t, err)
+	if len(diag.Cycles) != 1 || !slices.Equal(diag.Cycles[0].Members, []string{a.ID, b.ID}) {
+		t.Fatalf("MUTATION_KILL:domain-tarjan-multinode Tarjan missed 2-node cycle: %+v", diag.Cycles)
+	}
+}
+
 func TestMutKill_Domain_TarjanSelfEdge(t *testing.T) {
 	e, m := fixture()
 	a := create(t, e, "task", "")
@@ -887,6 +899,18 @@ func TestMutKill_Domain_ActivePlanExcludesCancelled(t *testing.T) {
 	clean(t, err)
 	if p.TotalElements != 0 {
 		t.Fatalf("MUTATION_KILL:domain-active-plan-cancelled active plan included cancelled task: %+v", p)
+	}
+}
+
+func TestMutKill_Domain_ActivePlanExcludesDone(t *testing.T) {
+	e, _ := fixture()
+	a := create(t, e, "task", "")
+	_, _, err := e.Update(t.Context(), a.ID, model.UpdatePatch{Status: ptr("done")}, nil)
+	clean(t, err)
+	p, _, err := e.Plan(t.Context(), model.PlanOptions{Active: true})
+	clean(t, err)
+	if p.TotalElements != 0 {
+		t.Fatalf("MUTATION_KILL:domain-active-plan-done active plan included done task: %+v", p)
 	}
 }
 
