@@ -1,7 +1,7 @@
 # Agentic Board — Unified Compiled Specification
 
 - **Project ID:** `proj_sengezwgd2gov3hi5bu5qx3d2e`
-- **Board Sequence (`board_seq`):** `92`
+- **Board Sequence (`board_seq`):** `94`
 - **Published Nodes:** `6` (`5` support edges)
 
 ## Table of Contents
@@ -14,7 +14,7 @@
   - [`SPEC-004` — SPEC-004: Remote Wire Protocol & Server](./specs/SPEC-004.md) (`accepted`)
   - [`SPEC-005` — SPEC-005: CLI & Haligward v8 Skill Contract](./specs/SPEC-005.md) (`accepted`)
 - **7. Executable Conformance Suites**
-  - [`CONF-001` — CONF-001: Swarma Board v2 Executable Conformance Vector Suite](./specs/CONF-001.md) (`accepted`)
+  - [`CONF-001` — CONF-001: Domain & DAG Engine Executable Conformance Suite](./specs/CONF-001.md) (`accepted`)
 
 ---
 
@@ -507,32 +507,48 @@ os.Args[1:]
 
 ## 7. Executable Conformance Suites
 
-### CONF-001: Swarma Board v2 Executable Conformance Vector Suite
+### CONF-001: Domain & DAG Engine Executable Conformance Suite
 
-- **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r1` (`rev_s2ykrtwrleas3a5zv3246e4i34`)
+- **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r2` (`rev_u3hueb77pyplvhc7zugzgbakhu`)
 - **Grounded On:** `SPEC-001`
 
-# CONF-001: Swarma Board v2 Executable Conformance Vector Suite
+# CONF-001: Domain & DAG Engine Executable Conformance Suite
 
-## Scope
+## 1. Governing Specification & Entrypoints
 
-Executable conformance suite verifying `SPEC-001` invariants identically across all three `DataProvider` transports (`LocalProvider`, `RemoteProvider` over loopback HTTP, and `RemoteProvider` over Unix-domain socket), plus CLI worktree discovery, server security boundaries, and Haligward skill packaging.
+- **Governs:** `SPEC-001` (`AB-DOM-001` through `AB-DOM-020`)
+- **Primary Test Paths:**
+  - `tools/agentic-board/internal/domain/engine_test.go`
+  - `tools/agentic-board/internal/model/validate_test.go`
+  - `tools/agentic-board/internal/conformance/suite_test.go` (differential execution across `localfs`, `remote-http`, and `remote-unix`)
+- **Runners:**
+  - `go test -race -count=1 ./internal/model ./internal/domain ./internal/conformance`
+  - Bounded native fuzzers (`-fuzztime=15s`): `FuzzValidateElementID`, `FuzzValidateResourceName`, `FuzzValidateLinkURI`, `FuzzValidateSnapshot`
+  - Native Go mutation gate: `go run ./cmd/mutgate` (100% mutant kill-rate required; `0` survivors)
 
-## Test Entrypoints & Acceptance Gates
+## 2. Positive & Negative / Anti-Vacuity Vector Matrix
 
-1. **Unified Provider Conformance (`C1`–`C5`):**
-   - Path: `tools/swarma-board/internal/conformance/suite_test.go`
-   - Runs every CRUD, DAG cycle, blocked-guard, frontier, topological plan, critical-path, diagnose, resource blob/link round-trip, path-traversal refusal, export/import, CAS revision-conflict, and concurrent claim race vector against `localfs.Store`, `remote.Client` (HTTP), and `remote.Client` (Unix socket).
-2. **CLI & Multi-Repo Worktree Discovery (`C6`):**
-   - Path: `tools/swarma-board/internal/cli/cli_test.go`
-   - Verifies zero-flag auto-discovery from product root, nested `backend/`/`frontend/` sub-repos, and linked Git worktrees pointing back to a sub-repo inside a product workspace, plus exit codes `0|1|2|3|4` and `--json` output stability.
-3. **Remote Server Auth & Limits (`C7`):**
-   - Path: `tools/swarma-board/internal/remote/server_test.go`
-   - Verifies fail-closed non-loopback `--token` requirement, constant-time bearer auth (`401`), project ID traversal refusal, and payload size bounds (`413`).
-4. **Haligward Native Packaging & Seating (`C8`):**
-   - Command: `haligward skill check .` (0 errors, 0 warnings) + isolated `haligward` profile install under `/tmp/swarma-board-rsi/hw-home` invoking the installed `swarma-board` and `swarma-board-server` shims directly.
-5. **Performance Budget:**
-   - Full `go test -race -count=1 ./...` offloaded to secondary build host MUST pass in under 30 seconds.
+| Vector | Rules | Positive Case (Anti-Vacuity Witness) | Negative / Exact Refusal Case |
+| --- | --- | --- | --- |
+| `V1-Hierarchy-IDs` | `AB-DOM-001..005` | Create `epic -> story -> task/bug`, case-insensitive `Get("task-001")`, normalized sorted labels, UTC timestamps | `epic` with parent -> `ErrInvalidParent`; `story` under `task` -> `ErrInvalidParent`; `TASK-000` -> `ErrInvalidRequest`; control char `ESC`/NUL in title -> `ErrInvalidRequest`; >10000 elements -> `ErrPayloadTooLarge` |
+| `V2-DAG-Guards` | `AB-DOM-006..009` | Valid DAG `Link`, complete blocker -> dependent unblocks & transitions `in_progress`/`review`/`done`, `Unlink` removes edge (incl. repairing injected dangling/self edge) | Self-edge / 2-node / 3-node cycle -> `ErrDependencyCycle`; ancestor/descendant edge -> `ErrDependencyConflict`; blocked `Update`/`Claim` -> `ErrBlocked`; `Link` onto `done` element or `cancelled` blocker -> `ErrBlocked`/`ErrDependencyConflict`; `Delete` referenced node -> `ErrDependencyConflict` + `blocking_ids`; `Unlink` missing edge -> `ErrNotFound` |
+| `V3-Claim-CAS` | `AB-DOM-010..012` | Unblocked `Claim` transitions `open`/`blocked` -> `in_progress`, idempotent same-owner re-claim, `Release` clears assignee to `open`/`blocked`, matching `expected` rev advances `+1` | Empty assignee -> `ErrInvalidRequest`; `Claim` or `Release` on `done`/`cancelled` -> `ErrDependencyConflict`; second worker claim/release -> `ErrAlreadyClaimed` + `current_assignee`; stale `expected` rev -> `ErrRevisionConflict` + `expected`/`actual` details with 0 mutations |
+| `V4-Plan-Frontier-Diagnose` | `AB-DOM-013..016` | Deterministic Kahn phases, `Active: true` omits `done` AND `cancelled` and strips satisfied blockers, container with dep edges preserved, critical-path lexicographic tie-break, `Frontier` priority/critical/ID sort, `List` valid filters | Invalid `ListFilter.Type`/`Status` or `FrontierOptions.Type` -> `ErrInvalidRequest`; missing `ScopeID` -> `ErrNotFound`; injected cycle/dangling/cancelled/corrupt blob -> `Plan.Usable=false`, `Diagnose.Healthy=false` with exact problem reasons (`corrupt_blob`, `missing_blob`, `done_with_active_blocker`) |
+| `V5-Resources-Snapshots-Sentinels` | `AB-DOM-017..020` | File attach (SHA-256 + exact size), link attach (`https://`, `file:///abs`, clean relative), `Export`/`Import` round-trip, `errors.Is` + `errors.As` across all 18 closed sentinel codes | `../escape`, `" foo "`, `a//b`, `javascript:alert(1)`, `file://` -> `ErrInvalidResource`; nil file reader -> `ErrInvalidResource`; >16 MiB file -> `ErrPayloadTooLarge`; cross-project snapshot -> `ErrInvalidRequest`; total snapshot blobs >24 MiB -> `ErrPayloadTooLarge`; mismatched SHA-256 or extra blob -> `ErrInvalidResource` |
+
+## 3. Bounded Fuzz & 100%-Kill Mutation Targets
+
+- **Fuzz Targets:** `FuzzValidateElementID`, `FuzzValidateResourceName`, `FuzzValidateLinkURI` (`internal/model`), `FuzzValidateSnapshot` (`internal/domain`).
+- **Mutation Targets (`mutgate` — 100% kill-rate):**
+  1. `internal/model/validate.go`: `AllowedParent` epic/story/task guards; `ValidateResourceName` traversal/whitespace checks; `ValidateLinkURI` scheme-smuggling (`:` in first segment) & `..` checks; `ValidElementID` zero-ordinal check.
+  2. `internal/domain/graph.go`: Tarjan SCC self-edge & multi-node cycle check; `blocked()` non-done guard; `checkAncestry()` ancestor/descendant guard; `Plan` `Active` terminal (`done`/`cancelled`) filter.
+  3. `internal/domain/engine.go`: `Claim` terminal/blocked/owner guards; `Release` terminal/owner/status guards; `Delete` dependent/child reference guard; `List` invalid type/status guard.
+  4. `internal/domain/resources.go`: `validateSnapshot` project-match check, SHA-256 mismatch check, total blob bytes cap check.
+
+## 4. Approximation & Boundary Ledger
+
+- Domain verification proves invariants via deterministic unit suites, three-backend differential suites, 15s bounded Go fuzzing per target, and targeted guard mutation testing (not unbounded machine-checked theorem proofs).
+- `MaxElements` (`10000`) and `MaxSnapshotBlobsBytes` (`24 MiB`) boundary tests exercise exact limit and limit+1 inputs on synthetic fixtures.
 
 ---
 
