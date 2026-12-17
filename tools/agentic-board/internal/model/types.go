@@ -158,15 +158,17 @@ type UpdatePatch struct {
 }
 
 type ClaimInput struct {
-	Assignee string `json:"assignee"`
-	Branch   string `json:"branch,omitempty"`
-	Note     string `json:"note,omitempty"`
+	Assignee   string `json:"assignee"`
+	Branch     string `json:"branch,omitempty"`
+	Note       string `json:"note,omitempty"`
+	NoteAuthor string `json:"note_author,omitempty"`
 }
 
 type ReleaseInput struct {
-	Assignee string `json:"assignee,omitempty"`
-	Status   string `json:"status,omitempty"` // "open" (default) or "blocked"
-	Note     string `json:"note,omitempty"`
+	Assignee   string `json:"assignee,omitempty"`
+	Status     string `json:"status,omitempty"` // "open" (default) or "blocked"
+	Note       string `json:"note,omitempty"`
+	NoteAuthor string `json:"note_author,omitempty"`
 }
 
 type ChecklistAction struct {

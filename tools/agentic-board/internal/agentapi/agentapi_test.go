@@ -109,8 +109,12 @@ func TestQuerySchemaGuideFiltersSortBatchAndTypedErrors(t *testing.T) {
 		t.Fatalf("guide() failed: err=%v out=%s", err, gAll)
 	}
 	gOne, err := eng.Query(ctx, `guide(topic="worktree-workflow")`, agentquery.HumanReadable)
-	if err != nil || !strings.Contains(string(gOne), "worker-task-lifecycle") {
-		t.Fatalf("guide(topic) failed: err=%v out=%s", err, gOne)
+	if err != nil || !strings.Contains(string(gOne), "worker-task-lifecycle") ||
+		!strings.Contains(string(gOne), "AGENTIC_BOARD_AUTHOR") ||
+		!strings.Contains(string(gOne), ".git/info/exclude") ||
+		!strings.Contains(string(gOne), "git commit -S") ||
+		!strings.Contains(string(gOne), "solo Lead") {
+		t.Fatalf("guide(topic) failed or missing DIR-172 workflow rules: err=%v out=%s", err, gOne)
 	}
 	gMiss, err := eng.Query(ctx, `guide(topic="missing")`, agentquery.HumanReadable)
 	if !errors.Is(err, model.ErrNotFound) || model.ExitCode(err) != 4 {
@@ -445,6 +449,138 @@ func TestMutationBatchCASFailStopDryRunConfirmAndAllowedValues(t *testing.T) {
 	}
 }
 
+func TestMutateCompactReceiptsAuthorshipAndCreateChecks(t *testing.T) {
+	ctx := context.Background()
+	store, err := localfs.Init(filepath.Join(t.TempDir(), ".agentic-board"), "ux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	eng := agentapi.New(store)
+
+	// 1. create(..., checks=[...]) positive + quoted semicolon + empty array + quoted string containing checks=[...]
+	longDesc := "LONG_DESC_MARKER " + strings.Repeat("d", 1500)
+	cOut, err := eng.Mutate(ctx, `create(type=task, title="Checks & Compact", desc="`+longDesc+`", checks=["Write spec", "Verify; test", "Run vet"]); create(type=task, title="Literal checks=[1,2]", checks=[])`, agentapi.MutateOptions{
+		Mode: agentquery.LLMReadable,
+	})
+	if err != nil {
+		t.Fatalf("create with checks failed: %v out=%s", err, cOut)
+	}
+	if strings.Contains(string(cOut), "LONG_DESC_MARKER") {
+		t.Fatalf("compact create receipt leaked full description: %s", cOut)
+	}
+	var compactCreates []map[string]any
+	if err := json.Unmarshal(cOut, &compactCreates); err != nil || len(compactCreates) != 2 ||
+		compactCreates[0]["op"] != "create" || compactCreates[0]["id"] != "TASK-001" || compactCreates[0]["status"] != "open" || compactCreates[0]["ok"] != true {
+		t.Fatalf("unexpected compact create receipts: %s (err=%v)", cOut, err)
+	}
+	el1, _, err := store.Get(ctx, "TASK-001")
+	if err != nil || len(el1.Checklist) != 3 || el1.Checklist[0].Text != "Write spec" || el1.Checklist[1].Text != "Verify; test" || el1.Checklist[2].Text != "Run vet" {
+		t.Fatalf("TASK-001 checklist mismatch: %+v err=%v", el1.Checklist, err)
+	}
+	el2, _, err := store.Get(ctx, "TASK-002")
+	if err != nil || el2.Title != "Literal checks=[1,2]" || len(el2.Checklist) != 0 {
+		t.Fatalf("TASK-002 mismatch: title=%q checks=%+v err=%v", el2.Title, el2.Checklist, err)
+	}
+
+	// Quoted JSON array form also accepted and validated in --dry-run (0 writes).
+	infoBefore, _ := store.Info(ctx)
+	if _, err := eng.Mutate(ctx, `create(type=task, title="DryChecks", checks=["step 1", "step 2"])`, agentapi.MutateOptions{DryRun: true, Mode: agentquery.LLMReadable}); err != nil {
+		t.Fatalf("dry-run create with checks failed: %v", err)
+	}
+	if _, err := eng.Mutate(ctx, `create(type=task, title="QuotedChecks", checks="[\"a\",\"b\"]")`, agentapi.MutateOptions{DryRun: true}); err != nil {
+		t.Fatalf("dry-run create with quoted JSON checks failed: %v", err)
+	}
+	// Negative checks validation cases -> ErrInvalidRequest, 0 writes.
+	for _, bad := range []string{
+		`create(type=task, title="Bad", checks=[""])`,
+		`create(type=task, title="Bad", checks=["  "])`,
+		`create(type=task, title="Bad", checks=[123])`,
+		`create(type=task, title="Bad", checks=["unclosed)`,
+		`create(type=task, title="Bad", checks=[["nested"]])`,
+		`create(type=task, title="Bad", checks=["a",])`,
+		`create(type=task, title="Bad", checks="not-array")`,
+		`create(type=task, title="Bad", checks=["a"], checks=["b"])`,
+	} {
+		if _, err := eng.Mutate(ctx, bad, agentapi.MutateOptions{Mode: agentquery.LLMReadable}); !errors.Is(err, model.ErrInvalidRequest) {
+			t.Fatalf("invalid checks %q = %v, want ErrInvalidRequest", bad, err)
+		}
+	}
+	infoAfter, _ := store.Info(ctx)
+	if infoAfter.Revision != infoBefore.Revision {
+		t.Fatalf("refused/dry-run checks mutated board: %d -> %d", infoBefore.Revision, infoAfter.Revision)
+	}
+
+	// 2. Consistent authorship across batch (claim + note + status + release) + compact receipt size check!
+	// Seed an initial accumulated note so we verify compact output never echoes note history.
+	if _, _, err := store.AddNote(ctx, "TASK-001", "seed", "ACCUMULATED_NOTE_BODY "+strings.Repeat("n", 800), nil); err != nil {
+		t.Fatal(err)
+	}
+	batchExpr := `claim(TASK-001, by="lead", note="claimed work"); note(TASK-001, text="progress x"); status(TASK-001, status=review, note="ready for review"); release(TASK-001, status=open, note="handing off")`
+	compactOut, err := eng.Mutate(ctx, batchExpr, agentapi.MutateOptions{
+		Mode:           agentquery.LLMReadable,
+		ExplicitAuthor: "lead",
+		DefaultAuthor:  "os-user-must-not-leak",
+	})
+	if err != nil {
+		t.Fatalf("authorship batch failed: %v out=%s", err, compactOut)
+	}
+	if strings.Contains(string(compactOut), "LONG_DESC_MARKER") || strings.Contains(string(compactOut), "ACCUMULATED_NOTE_BODY") {
+		t.Fatalf("compact batch receipt leaked element body or note history: %s", compactOut)
+	}
+	if len(compactOut) > 450 {
+		t.Fatalf("compact 4-step receipt too verbose (%d bytes): %s", len(compactOut), compactOut)
+	}
+	var compactBatch []map[string]any
+	if err := json.Unmarshal(compactOut, &compactBatch); err != nil || len(compactBatch) != 4 ||
+		compactBatch[0]["op"] != "claim" || compactBatch[0]["assignee"] != "lead" ||
+		compactBatch[1]["op"] != "note" || compactBatch[2]["op"] != "status" || compactBatch[2]["status"] != "review" ||
+		compactBatch[3]["op"] != "release" || compactBatch[3]["status"] != "open" {
+		t.Fatalf("unexpected compact 4-step receipts: %s", compactOut)
+	}
+	// Verify ALL 4 new notes attributed to "lead" (never "os-user-must-not-leak")!
+	got1, _, err := store.Get(ctx, "TASK-001")
+	if err != nil || len(got1.Notes) != 5 {
+		t.Fatalf("expected 5 notes on TASK-001, got %+v err=%v", got1.Notes, err)
+	}
+	for i := 1; i < 5; i++ {
+		if got1.Notes[i].Author != "lead" {
+			t.Fatalf("note[%d] author = %q, want %q (full=%+v)", i, got1.Notes[i].Author, "lead", got1.Notes[i])
+		}
+	}
+
+	// Verify inline author="..." overrides by/default on claim/release/status/note,
+	// and without ExplicitAuthor, claim/release with by="w1" uses "w1" rather than OS $USER!
+	if _, err := eng.Mutate(ctx, `claim(TASK-002, by="w1", note="w1 claim"); release(TASK-002, by="w1", note="lead override", author="lead")`, agentapi.MutateOptions{
+		Mode:          agentquery.LLMReadable,
+		DefaultAuthor: "os-user-must-not-leak",
+	}); err != nil {
+		t.Fatalf("inline author override batch failed: %v", err)
+	}
+	got2, _, err := store.Get(ctx, "TASK-002")
+	if err != nil || len(got2.Notes) != 2 || got2.Notes[0].Author != "w1" || got2.Notes[1].Author != "lead" {
+		t.Fatalf("inline author precedence mismatch: %+v err=%v", got2.Notes, err)
+	}
+	// Explicit empty author="" in DSL MUST be refused with ErrInvalidRequest.
+	for _, bad := range []string{
+		`note(TASK-002, text="x", author="")`,
+		`status(TASK-002, status=open, note="x", author="  ")`,
+		`release(TASK-002, note="x", author="")`,
+	} {
+		if _, err := eng.Mutate(ctx, bad, agentapi.MutateOptions{}); !errors.Is(err, model.ErrInvalidRequest) {
+			t.Fatalf("empty author %q = %v, want ErrInvalidRequest", bad, err)
+		}
+	}
+	// HumanReadable (--json) MUST still return full element payload.
+	jsonOut, err := eng.Mutate(ctx, `note(TASK-001, text="json full")`, agentapi.MutateOptions{
+		Mode:           agentquery.HumanReadable,
+		ExplicitAuthor: "lead",
+	})
+	if err != nil || !strings.Contains(string(jsonOut), "LONG_DESC_MARKER") {
+		t.Fatalf("HumanReadable (--json) m output lost full element receipt: err=%v out=%s", err, jsonOut)
+	}
+}
+
 type countingReader struct {
 	r         io.Reader
 	total     *atomic.Int64
@@ -672,8 +808,8 @@ func TestGrepCapsSnapshotConsistencyBinarySkipAndSanitization(t *testing.T) {
 }
 
 func FuzzAgentQueryDSL(f *testing.F) {
-	f.Add(`schema()`, `create(type=task, title="x")`, `NEEDLE`, `*.md`)
-	f.Add(`list(); create(type=task, title="x")`, `create(type=task, title="a;b"); delete(TASK-001)`, `[bad`, `[bad`)
+	f.Add(`schema()`, `create(type=task, title="x", checks=["a", "b"])`, `NEEDLE`, `*.md`)
+	f.Add(`list(); create(type=task, title="x")`, `create(type=task, title="a;b", checks=["unclosed); delete(TASK-001)`, `[bad`, `[bad`)
 	f.Add(`get(TASK-001) { overview }`, `delete(TASK-001, dry_run=false)`, strings.Repeat("a", 1025), ``)
 	eng := agentapi.New(nil)
 	// Derive complete registered mutation set dynamically from schema() metadata.
@@ -906,5 +1042,27 @@ func TestMutKill_AgentAPI_GrepBinaryAndUTF8Skip(t *testing.T) {
 	}
 	if strings.Contains(string(out), "a.bin") || strings.Contains(string(out), "b.txt") {
 		t.Fatalf("MUTATION_KILL:agentapi-grep-binary-skip binary/invalid-UTF8 matched: out=%s", out)
+	}
+}
+
+func TestMutKill_AgentAPI_MutateCompactReceipt(t *testing.T) {
+	ctx := context.Background()
+	store := seedDeterministicBoard(t)
+	out, err := agentapi.New(store).Mutate(ctx, `note(TASK-001, text="compact receipt check")`, agentapi.MutateOptions{
+		Mode:           agentquery.LLMReadable,
+		ExplicitAuthor: "lead",
+	})
+	if err != nil {
+		t.Fatalf("unexpected mutate error: %v", err)
+	}
+	if strings.Contains(string(out), "Handles") || strings.Contains(string(out), `"element"`) {
+		t.Fatalf("MUTATION_KILL:agentapi-m-compact-receipt compact mode echoed full element body: %s", out)
+	}
+}
+
+func TestMutKill_AgentAPI_CreateChecksBracketList(t *testing.T) {
+	eng := agentapi.New(nil)
+	if _, err := eng.ValidateMutation(`create(type=task, title="Check", checks=["step 1", "step 2"])`, agentapi.MutateOptions{}); err != nil {
+		t.Fatalf("MUTATION_KILL:agentapi-create-checks-bracket bracket checks=[...] rejected: %v", err)
 	}
 }

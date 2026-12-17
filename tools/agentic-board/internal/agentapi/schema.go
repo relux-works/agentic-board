@@ -5,11 +5,14 @@ package agentapi
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/relux-works/agentic-board/internal/domain"
 	"github.com/relux-works/agentic-board/internal/model"
@@ -285,8 +288,10 @@ func (e *Engine) registerGuides(s *agentquery.Schema[model.Element]) {
 		WhenToUse: "When claiming, implementing, reviewing, or releasing tasks across parallel worktrees.",
 		Rules: []string{
 			"Lead owns the product DAG (epics, stories, tasks, blocked_by edges); workers claim unblocked tasks.",
+			"Keep local .agentic-board/ out of Git by adding it to .gitignore or .git/info/exclude, and export AGENTIC_BOARD_AUTHOR so notes and transitions attribute cleanly.",
 			"Claim atomically with your worker ID and branch before writing code.",
-			"Update status to done with the signed commit SHA and concise verification note in one atomic update.",
+			"Create a signed commit with git commit -S when commit signing is configured, otherwise a clean git commit.",
+			"Workers transition completed tasks to review --commit <sha> for Lead review and merge; a solo Lead may move verified self-implemented tasks directly to done --commit <sha>.",
 			"Release back to open or blocked if you hit an external blocker so other workers stay informed.",
 		},
 		Workflows: []agentquery.GuideWorkflow{
@@ -294,9 +299,10 @@ func (e *Engine) registerGuides(s *agentquery.Schema[model.Element]) {
 				Name:    "worker-task-lifecycle",
 				Trigger: "Picking up an unblocked frontier task",
 				Steps: []string{
+					`export AGENTIC_BOARD_AUTHOR="worker-1"`,
 					`agentic-board q 'frontier(take=5)'`,
 					`agentic-board m 'claim(TASK-001, by="worker-1", branch="feat/task-001")'`,
-					`agentic-board m 'status(TASK-001, status=done, commit="abc1234", note="Tests green")'`,
+					`agentic-board m 'status(TASK-001, status=review, commit="abc1234", note="Tests green; ready for Lead review")'`,
 				},
 			},
 		},
@@ -311,6 +317,8 @@ func (e *Engine) registerGuides(s *agentquery.Schema[model.Element]) {
 		WhenToUse: "Whenever modifying board state via m '<mutation>'.",
 		Rules: []string{
 			"Pass --if-match <rev> on contended mutations; batched m calls advance the expected revision after each succeeded step and fail-stop on error.",
+			"Default compact/llm output emits minimal per-step receipts (ok, op, id, status, revision); pass --json or --format json for full element payloads.",
+			"Pass --author NAME (or export AGENTIC_BOARD_AUTHOR) or inline author=\"...\" on note/status/claim/release for consistent attribution.",
 			"Destructive mutations (delete, remove_resource) require --confirm (or --dry-run to preview).",
 			"Never pass inline dry_run=... inside the DSL; always use the CLI --dry-run flag.",
 		},
@@ -319,7 +327,7 @@ func (e *Engine) registerGuides(s *agentquery.Schema[model.Element]) {
 				Name:    "atomic-batch-create",
 				Trigger: "Creating multiple tasks from a known revision",
 				Steps: []string{
-					`agentic-board --if-match 3 m 'create(type=task, title="API schema"); create(type=task, title="Wire tests")'`,
+					`agentic-board --if-match 3 m 'create(type=task, title="API schema", checks=["Write spec", "Add tests"]); create(type=task, title="Wire tests")'`,
 					`agentic-board m 'delete(TASK-009)' --dry-run`,
 					`agentic-board m 'delete(TASK-009)' --confirm`,
 				},
@@ -379,10 +387,14 @@ func (e *Engine) registerMutations(s *agentquery.Schema[model.Element]) {
 			{Name: "repo", Type: "string", Optional: true},
 			{Name: "labels", Type: "string", Optional: true, Description: "Comma-separated labels"},
 			{Name: "blocked_by", Type: "string", Optional: true, Description: "Comma-separated blocker IDs"},
+			{Name: "checks", Type: "array", Optional: true, Description: `JSON array of checklist item strings, e.g. checks=["Write tests", "Run vet"]`},
 		},
 		Destructive: false,
 		Idempotent:  false,
-		Examples:    []string{`create(type=task, title="Implement parser", priority=high, repo=backend)`},
+		Examples: []string{
+			`create(type=task, title="Implement parser", priority=high, repo=backend)`,
+			`create(type=task, title="Add API", checks=["Define types", "Add tests"])`,
+		},
 	})
 
 	s.MutationWithMetadata("update", e.mutUpdate, agentquery.MutationMetadata{
@@ -428,6 +440,7 @@ func (e *Engine) registerMutations(s *agentquery.Schema[model.Element]) {
 			{Name: "by", Type: "string", Required: true},
 			{Name: "branch", Type: "string", Optional: true},
 			{Name: "note", Type: "string", Optional: true},
+			{Name: "author", Type: "string", Optional: true},
 		},
 		Destructive: false,
 		Idempotent:  false,
@@ -441,6 +454,7 @@ func (e *Engine) registerMutations(s *agentquery.Schema[model.Element]) {
 			{Name: "by", Type: "string", Optional: true},
 			{Name: "status", Type: "string", Optional: true, Enum: releaseStatuses},
 			{Name: "note", Type: "string", Optional: true},
+			{Name: "author", Type: "string", Optional: true},
 		},
 		Destructive: false,
 		Idempotent:  false,
@@ -1135,6 +1149,67 @@ func mutID(mctx agentquery.MutationContext[model.Element]) string {
 	return mctx.PositionalArg()
 }
 
+func parseChecksArg(raw string) ([]string, error) {
+	if !utf8.ValidString(raw) {
+		return nil, model.NewError(model.CodeInvalidRequest, "checks must be valid UTF-8")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "[") {
+		return nil, model.NewError(model.CodeInvalidRequest, "checks must be a JSON array of strings")
+	}
+	var items []string
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	if err := dec.Decode(&items); err != nil {
+		return nil, model.NewError(model.CodeInvalidRequest, "checks must be a JSON array of strings")
+	}
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return nil, model.NewError(model.CodeInvalidRequest, "checks contains trailing content")
+	}
+	for _, item := range items {
+		if strings.TrimSpace(item) == "" {
+			return nil, model.NewError(model.CodeInvalidRequest, "checklist item cannot be empty")
+		}
+	}
+	return items, nil
+}
+
+func (e *Engine) resolveNoteAuthor(argAuthor string) string {
+	if argAuthor != "" {
+		return argAuthor
+	}
+	if e.explicitAuthor != "" {
+		return e.explicitAuthor
+	}
+	return e.defaultAuthor
+}
+
+func (e *Engine) resolveClaimReleaseAuthor(argAuthor, by string) string {
+	if argAuthor != "" {
+		return argAuthor
+	}
+	if e.explicitAuthor != "" {
+		return e.explicitAuthor
+	}
+	if by != "" {
+		return by
+	}
+	return e.defaultAuthor
+}
+
+func validateOptionalAuthorArg(mctx agentquery.MutationContext[model.Element]) (string, error) {
+	v, ok := mctx.ArgMap["author"]
+	if !ok {
+		return "", nil
+	}
+	if strings.TrimSpace(v) == "" {
+		return "", model.NewError(model.CodeInvalidRequest, "author cannot be empty")
+	}
+	if err := model.ValidateSingleLine("author", v); err != nil {
+		return "", err
+	}
+	return v, nil
+}
+
 func (e *Engine) mutCreate(mctx agentquery.MutationContext[model.Element]) (any, error) {
 	var blockedBy []string
 	if rawBlocked, ok := mctx.ArgMap["blocked_by"]; ok {
@@ -1143,6 +1218,14 @@ func (e *Engine) mutCreate(mctx agentquery.MutationContext[model.Element]) (any,
 			return nil, e.recordMut(0, err)
 		}
 		blockedBy = parsed
+	}
+	var checks []string
+	if rawChecks, ok := mctx.ArgMap["checks"]; ok {
+		parsed, err := parseChecksArg(rawChecks)
+		if err != nil {
+			return nil, e.recordMut(0, err)
+		}
+		checks = parsed
 	}
 	in := model.CreateInput{
 		Type:               strings.ToLower(mctx.ArgMap["type"]),
@@ -1154,6 +1237,7 @@ func (e *Engine) mutCreate(mctx agentquery.MutationContext[model.Element]) (any,
 		Repo:               mctx.ArgMap["repo"],
 		Labels:             model.NormalizeLabels(splitCSV(mctx.ArgMap["labels"])),
 		BlockedBy:          blockedBy,
+		Checklist:          checks,
 	}
 	if strings.TrimSpace(in.Title) == "" {
 		return nil, e.recordMut(0, model.NewError(model.CodeInvalidRequest, "title cannot be empty"))
@@ -1243,17 +1327,17 @@ func (e *Engine) mutStatus(mctx agentquery.MutationContext[model.Element]) (any,
 		val := v
 		patch.CommitSHA = &val
 	}
+	argAuthor, err := validateOptionalAuthorArg(mctx)
+	if err != nil {
+		return nil, e.recordMut(0, err)
+	}
 	if v, ok := mctx.ArgMap["note"]; ok {
 		if strings.TrimSpace(v) == "" {
 			return nil, e.recordMut(0, model.NewError(model.CodeInvalidRequest, "note text cannot be empty"))
 		}
 		val := v
 		patch.Note = &val
-		author := mctx.ArgMap["author"]
-		if author == "" {
-			author = e.defaultAuthor
-		}
-		patch.NoteAuthor = author
+		patch.NoteAuthor = e.resolveNoteAuthor(argAuthor)
 	}
 	if mctx.DryRun {
 		dry, rev, err := e.dryRunEngine(e.curCtx)
@@ -1282,7 +1366,16 @@ func (e *Engine) mutClaim(mctx agentquery.MutationContext[model.Element]) (any, 
 	if v, ok := mctx.ArgMap["note"]; ok && strings.TrimSpace(v) == "" {
 		return nil, e.recordMut(0, model.NewError(model.CodeInvalidRequest, "note text cannot be empty"))
 	}
-	in := model.ClaimInput{Assignee: by, Branch: mctx.ArgMap["branch"], Note: mctx.ArgMap["note"]}
+	argAuthor, err := validateOptionalAuthorArg(mctx)
+	if err != nil {
+		return nil, e.recordMut(0, err)
+	}
+	in := model.ClaimInput{
+		Assignee:   by,
+		Branch:     mctx.ArgMap["branch"],
+		Note:       mctx.ArgMap["note"],
+		NoteAuthor: e.resolveClaimReleaseAuthor(argAuthor, by),
+	}
 	if mctx.DryRun {
 		dry, rev, err := e.dryRunEngine(e.curCtx)
 		if err != nil {
@@ -1306,10 +1399,16 @@ func (e *Engine) mutRelease(mctx agentquery.MutationContext[model.Element]) (any
 	if v, ok := mctx.ArgMap["note"]; ok && strings.TrimSpace(v) == "" {
 		return nil, e.recordMut(0, model.NewError(model.CodeInvalidRequest, "note text cannot be empty"))
 	}
+	argAuthor, err := validateOptionalAuthorArg(mctx)
+	if err != nil {
+		return nil, e.recordMut(0, err)
+	}
+	by := mctx.ArgMap["by"]
 	in := model.ReleaseInput{
-		Assignee: mctx.ArgMap["by"],
-		Status:   strings.ToLower(mctx.ArgMap["status"]),
-		Note:     mctx.ArgMap["note"],
+		Assignee:   by,
+		Status:     strings.ToLower(mctx.ArgMap["status"]),
+		Note:       mctx.ArgMap["note"],
+		NoteAuthor: e.resolveClaimReleaseAuthor(argAuthor, by),
 	}
 	if mctx.DryRun {
 		dry, rev, err := e.dryRunEngine(e.curCtx)
@@ -1383,10 +1482,11 @@ func (e *Engine) mutNote(mctx agentquery.MutationContext[model.Element]) (any, e
 	if strings.TrimSpace(text) == "" {
 		return nil, e.recordMut(0, model.NewError(model.CodeInvalidRequest, "note text cannot be empty"))
 	}
-	author := mctx.ArgMap["author"]
-	if author == "" {
-		author = e.defaultAuthor
+	argAuthor, err := validateOptionalAuthorArg(mctx)
+	if err != nil {
+		return nil, e.recordMut(0, err)
 	}
+	author := e.resolveNoteAuthor(argAuthor)
 	if mctx.DryRun {
 		dry, rev, err := e.dryRunEngine(e.curCtx)
 		if err != nil {

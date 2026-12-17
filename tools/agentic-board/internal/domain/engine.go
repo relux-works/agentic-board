@@ -492,8 +492,13 @@ func (e *Engine) Claim(ctx context.Context, id string, in model.ClaimInput, expe
 	if err := validateSingleLines([2]string{"assignee", in.Assignee}, [2]string{"branch", in.Branch}); err != nil {
 		return model.Element{}, 0, err
 	}
-	if in.Note != "" && strings.TrimSpace(in.Note) == "" {
-		return model.Element{}, 0, invalid("note text cannot be empty")
+	if in.Note != "" {
+		if strings.TrimSpace(in.Note) == "" {
+			return model.Element{}, 0, invalid("note text cannot be empty")
+		}
+		if err := model.ValidateSingleLine("note_author", in.NoteAuthor); err != nil {
+			return model.Element{}, 0, err
+		}
 	}
 	return e.mutate(ctx, id, expected, func(s *model.BoardState, el *model.Element) error {
 		if model.IsTerminal(el.Status) {
@@ -513,7 +518,11 @@ func (e *Engine) Claim(ctx context.Context, id string, in model.ClaimInput, expe
 			el.Status = model.StatusInProgress
 		}
 		if in.Note != "" {
-			e.note(el, in.Assignee, in.Note)
+			noteAuthor := in.NoteAuthor
+			if noteAuthor == "" {
+				noteAuthor = in.Assignee
+			}
+			e.note(el, noteAuthor, in.Note)
 		}
 		return nil
 	})
@@ -530,8 +539,13 @@ func (e *Engine) Release(ctx context.Context, id string, in model.ReleaseInput, 
 	if err := model.ValidateSingleLine("assignee", in.Assignee); err != nil {
 		return model.Element{}, 0, err
 	}
-	if in.Note != "" && strings.TrimSpace(in.Note) == "" {
-		return model.Element{}, 0, invalid("note text cannot be empty")
+	if in.Note != "" {
+		if strings.TrimSpace(in.Note) == "" {
+			return model.Element{}, 0, invalid("note text cannot be empty")
+		}
+		if err := model.ValidateSingleLine("note_author", in.NoteAuthor); err != nil {
+			return model.Element{}, 0, err
+		}
 	}
 	return e.mutate(ctx, id, expected, func(_ *model.BoardState, el *model.Element) error {
 		if model.IsTerminal(el.Status) {
@@ -543,7 +557,11 @@ func (e *Engine) Release(ctx context.Context, id string, in model.ReleaseInput, 
 		el.Assignee = ""
 		el.Status = targetStatus
 		if in.Note != "" {
-			e.note(el, in.Assignee, in.Note)
+			noteAuthor := in.NoteAuthor
+			if noteAuthor == "" {
+				noteAuthor = in.Assignee
+			}
+			e.note(el, noteAuthor, in.Note)
 		}
 		return nil
 	})

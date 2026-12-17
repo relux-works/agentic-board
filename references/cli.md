@@ -53,7 +53,7 @@ from the current directory name.
 | `diagnose` | Print cycles, problems, and warnings |
 | `export FILE_OR_DASH`, `import FILE_OR_DASH` | Transfer a JSON snapshot with attachment bytes; `-` means stdout or stdin |
 | `q '<query>'` | Layer-1 Query DSL (`schema()`, `guide()`, `get`, `list`, `count`, `distinct`, `summary`, `frontier`, `plan`, `diagnose`, `resources`); `;` batching; `--format compact\|llm\|json` (default `compact`, or `json` with `--json`) |
-| `m '<mutation>'` | Layer-3 Mutation DSL (`create`, `update`, `status`, `claim`, `release`, `link`, `unlink`, `note`, `check`, `delete`, `remove_resource`); fail-stop `;` batching with chained `--if-match` CAS; `--dry-run`, `--confirm` (required for `delete`/`remove_resource`), `--author NAME`, `--format compact\|llm\|json` |
+| `m '<mutation>'` | Layer-3 Mutation DSL (`create` with optional `checks=[...]`, `update`, `status`, `claim`, `release`, `link`, `unlink`, `note`, `check`, `delete`, `remove_resource`); fail-stop `;` batching with chained `--if-match` CAS; crisp compact receipts in `compact`/`llm` mode (full element receipts under `--json` / `--format json`); optional `author="..."` on `note`/`status`/`claim`/`release`; `--dry-run`, `--confirm` (required for `delete`/`remove_resource`), `--author NAME`, `--format compact\|llm\|json` |
 | `grep '<pattern>'` | Layer-2 scoped full-text RE2 regex search across elements, notes, and UTF-8 resources over `DataProvider` (local & remote parity); `--file GLOB`, `-i`/`--ignore-case`, `-C`/`--context N`, `--format compact\|llm\|json` |
 | `version [--remote]` | Read client build info or the selected server's version |
 

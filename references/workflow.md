@@ -11,7 +11,9 @@ product/
 
 ## Lead sets up the board
 
-For a local board, run this from the product root.
+For a local board, run this from the product root (and add `.agentic-board/` to
+`.gitignore` or `.git/info/exclude` so local board state stays untracked in Git;
+export `AGENTIC_BOARD_AUTHOR` so notes and transitions attribute cleanly).
 
 ```sh
 agentic-board init --project product
@@ -77,13 +79,15 @@ agentic-board claim TASK-002 --by frontend-worker --branch feat/product-ui
 ```
 
 Each worker implements the task, runs their repository's tests, and commits
-the reviewed change with `git commit -S`. When ready for review, run
+the reviewed change with `git commit -S` when commit signing is configured
+(otherwise a clean `git commit`). When ready for Lead review, run
 `agentic-board status TASK-001 review --commit "$(git rev-parse HEAD)"` in the
 backend worktree and the corresponding command for `TASK-002` in the frontend
 worktree.
 
-The Lead reviews and merges each branch in its own repository. For a clean
-fast-forward merge, run the following from the product root.
+The Lead reviews and merges each branch in its own repository (a solo Lead may
+move verified self-implemented tasks directly to `done --commit <sha>`). For a
+clean fast-forward merge, run the following from the product root.
 
 ```sh
 git -C backend merge --ff-only feat/product-api

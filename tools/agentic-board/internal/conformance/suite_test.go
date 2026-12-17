@@ -523,6 +523,7 @@ type agentParitySnapshot struct {
 	enumHintExit      int
 	dryRunOut         string
 	chainedCreateOut  string
+	compactBatchOut   string
 	confirmedDestrOut string
 	finalBoardIDs     []string
 	finalTask1Res     int
@@ -766,6 +767,25 @@ func runAgentFacingAPITrace(t *testing.T, p model.DataProvider) agentParitySnaps
 	normCreate, _ := json.Marshal(normalizeTimestamps(rawCreateAny))
 	out.chainedCreateOut = string(normCreate)
 
+	// Compact m receipts + create checks=[...] + consistent authorship parity across localfs/HTTP/Unix!
+	compactOut, err := eng.Mutate(ctx, `create(type=task, title="ChecksParity", checks=["step 1", "step 2"]); claim(TASK-005, by="lead", note="claimed"); note(TASK-005, text="noted"); release(TASK-005, status=open, note="released")`, agentapi.MutateOptions{
+		Mode:           agentquery.LLMReadable,
+		ExplicitAuthor: "lead",
+		DefaultAuthor:  "os-leak",
+	})
+	if err != nil {
+		t.Fatalf("compact checks+authorship batch: %v out=%s", err, compactOut)
+	}
+	out.compactBatchOut = string(compactOut)
+	if strings.Contains(out.compactBatchOut, "claimed") || strings.Contains(out.compactBatchOut, "step 1") {
+		t.Fatalf("compact m batch leaked note or checklist body: %s", compactOut)
+	}
+	el5, _, err := p.Get(ctx, "TASK-005")
+	if err != nil || len(el5.Checklist) != 2 || len(el5.Notes) != 3 ||
+		el5.Notes[0].Author != "lead" || el5.Notes[1].Author != "lead" || el5.Notes[2].Author != "lead" {
+		t.Fatalf("TASK-005 checks/authorship parity failed: %+v err=%v", el5, err)
+	}
+
 	// Interleaved concurrent external write mid-batch -> stmt 1 ok (full result preserved!),
 	// stmt 2 revision_conflict with exact expected/actual details (exit 4), stmt 3 SKIPPED!
 	curInfo, err := p.Info(ctx)
@@ -800,7 +820,7 @@ func runAgentFacingAPITrace(t *testing.T, p model.DataProvider) agentParitySnaps
 		Revision model.Revision `json:"revision"`
 	}
 	if err := json.Unmarshal(prefixBytes, &prefixRes); err != nil ||
-		prefixRes.Element.ID != "TASK-005" || prefixRes.Element.Title != "BeforeRace" || prefixRes.Revision != interleaveRev+1 {
+		prefixRes.Element.ID != "TASK-006" || prefixRes.Element.Title != "BeforeRace" || prefixRes.Revision != interleaveRev+1 {
 		t.Fatalf("unexpected interleaved CAS prefix outcome[0]: %s", prefixBytes)
 	}
 	var rawInterAny any
@@ -818,8 +838,8 @@ func runAgentFacingAPITrace(t *testing.T, p model.DataProvider) agentParitySnaps
 		t.Fatal(err)
 	}
 	out.finalRev = info.Revision
-	if out.finalRev != rev+6 {
-		t.Fatalf("finalRev = %d, want %d", out.finalRev, rev+6)
+	if out.finalRev != rev+10 {
+		t.Fatalf("finalRev = %d, want %d", out.finalRev, rev+10)
 	}
 	finalEls, finalListRev, err := p.List(ctx, model.ListFilter{})
 	if err != nil || finalListRev != out.finalRev {
@@ -831,7 +851,7 @@ func runAgentFacingAPITrace(t *testing.T, p model.DataProvider) agentParitySnaps
 			out.finalTask1Res = len(el.Resources)
 		}
 	}
-	if !reflect.DeepEqual(out.finalBoardIDs, []string{"EPIC-001", "TASK-001", "TASK-003", "TASK-004", "TASK-005"}) || out.finalTask1Res != 0 {
+	if !reflect.DeepEqual(out.finalBoardIDs, []string{"EPIC-001", "TASK-001", "TASK-003", "TASK-004", "TASK-005", "TASK-006"}) || out.finalTask1Res != 0 {
 		t.Fatalf("unexpected final board state: ids=%v task1Res=%d", out.finalBoardIDs, out.finalTask1Res)
 	}
 	return out

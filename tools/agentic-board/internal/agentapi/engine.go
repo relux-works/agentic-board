@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/relux-works/agentic-board/internal/domain"
 	"github.com/relux-works/agentic-board/internal/model"
@@ -17,11 +19,12 @@ import (
 
 // MutateOptions configures Layer-3 mutation execution.
 type MutateOptions struct {
-	Mode          agentquery.OutputMode
-	DryRun        bool
-	Confirm       bool
-	DefaultAuthor string
-	Expected      *model.Revision
+	Mode           agentquery.OutputMode
+	DryRun         bool
+	Confirm        bool
+	ExplicitAuthor string // --author flag or AGENTIC_BOARD_AUTHOR env (precedes claim/release by and $USER)
+	DefaultAuthor  string // final fallback author (including $USER)
+	Expected       *model.Revision
 }
 
 // MutationOutcome is the serialized per-statement result of `m`, preserving
@@ -53,6 +56,7 @@ type Engine struct {
 	curDryEngine       *domain.Engine
 	curDryBaseRev      model.Revision
 	curDryCountersAuth bool
+	explicitAuthor     string
 	defaultAuthor      string
 }
 
@@ -261,6 +265,115 @@ func (e *Engine) IsPureMetadataQuery(input string) bool {
 	return true
 }
 
+// normalizeBracketListArgs converts unquoted JSON string-array arguments such
+// as `checks=["a", "b"]` into canonical quoted string literals before parsing
+// via agentquery v1.8.0 (whose tokenizer does not define `[` / `]` tokens).
+// Quoted string literals are never modified.
+func normalizeBracketListArgs(input string) (string, error) {
+	if !strings.ContainsRune(input, '[') {
+		return input, nil
+	}
+	var out strings.Builder
+	out.Grow(len(input) + 16)
+	inStr := false
+	for i := 0; i < len(input); {
+		ch := input[i]
+		if inStr {
+			out.WriteByte(ch)
+			if ch == '\\' && i+1 < len(input) {
+				i++
+				out.WriteByte(input[i])
+			} else if ch == '"' {
+				inStr = false
+			}
+			i++
+			continue
+		}
+		if ch == '"' {
+			inStr = true
+			out.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch == '[' && precededByNamedEquals(input[:i]) {
+			end, err := findMatchingBracket(input, i)
+			if err != nil {
+				return "", err
+			}
+			raw := input[i : end+1]
+			if !utf8.ValidString(raw) {
+				return "", model.NewError(model.CodeInvalidRequest, "array argument must be valid UTF-8")
+			}
+			var items []string
+			dec := json.NewDecoder(strings.NewReader(raw))
+			if err := dec.Decode(&items); err != nil {
+				return "", model.NewError(model.CodeInvalidRequest, "array argument must be a JSON array of strings")
+			}
+			if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+				return "", model.NewError(model.CodeInvalidRequest, "invalid trailing content in array argument")
+			}
+			if items == nil {
+				items = []string{}
+			}
+			canon, err := EncodeJSONNoEscape(items)
+			if err != nil {
+				return "", model.WrapError(model.CodeInvalidRequest, "encode array argument", err)
+			}
+			out.WriteString(strconv.Quote(string(canon)))
+			i = end + 1
+			continue
+		}
+		out.WriteByte(ch)
+		i++
+	}
+	return out.String(), nil
+}
+
+func precededByNamedEquals(prefix string) bool {
+	j := len(prefix) - 1
+	for j >= 0 && (prefix[j] == ' ' || prefix[j] == '\t' || prefix[j] == '\n' || prefix[j] == '\r') {
+		j--
+	}
+	if j < 0 || prefix[j] != '=' {
+		return false
+	}
+	j--
+	for j >= 0 && (prefix[j] == ' ' || prefix[j] == '\t' || prefix[j] == '\n' || prefix[j] == '\r') {
+		j--
+	}
+	if j < 0 {
+		return false
+	}
+	c := prefix[j]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+func findMatchingBracket(input string, start int) (int, error) {
+	inStr := false
+	for i := start + 1; i < len(input); i++ {
+		ch := input[i]
+		if inStr {
+			if ch == '\\' && i+1 < len(input) {
+				i++
+				continue
+			}
+			if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inStr = true
+		case '[':
+			return 0, model.NewError(model.CodeInvalidRequest, "nested arrays are not supported")
+		case ']':
+			return i, nil
+		}
+	}
+	return 0, model.NewError(model.CodeInvalidRequest, "unterminated '[' array argument")
+}
+
 // ValidateMutation parses and validates a Layer-3 `m` DSL string across ALL
 // statements before execution (write-only isolation, reserved dry_run,
 // duplicate-key refusal, positional bounds, and destructive --confirm check).
@@ -268,7 +381,11 @@ func (e *Engine) ValidateMutation(input string, opts MutateOptions) (*agentquery
 	if strings.TrimSpace(input) == "" {
 		return nil, model.NewError(model.CodeInvalidRequest, "mutation cannot be empty")
 	}
-	ast, err := e.schema.Parse(input)
+	normalized, err := normalizeBracketListArgs(input)
+	if err != nil {
+		return nil, err
+	}
+	ast, err := e.schema.Parse(normalized)
 	if err != nil {
 		return nil, mapAgentQueryErr(err)
 	}
@@ -511,6 +628,7 @@ func (e *Engine) Mutate(ctx context.Context, input string, opts MutateOptions) (
 	e.curDryEngine = nil
 	e.curDryBaseRev = 0
 	e.curDryCountersAuth = false
+	e.explicitAuthor = opts.ExplicitAuthor
 	e.defaultAuthor = opts.DefaultAuthor
 
 	var currentExpected *model.Revision
@@ -607,10 +725,22 @@ func (e *Engine) Mutate(ctx context.Context, input string, opts MutateOptions) (
 	}
 
 	var payload any
-	if len(outcomes) == 1 {
-		payload = outcomes[0]
+	if opts.Mode == agentquery.LLMReadable {
+		compact := make([]map[string]any, len(outcomes))
+		for i, o := range outcomes {
+			compact[i] = compactMutationOutcome(ast.Statements[i].Operation, o)
+		}
+		if len(compact) == 1 {
+			payload = compact[0]
+		} else {
+			payload = compact
+		}
 	} else {
-		payload = outcomes
+		if len(outcomes) == 1 {
+			payload = outcomes[0]
+		} else {
+			payload = outcomes
+		}
 	}
 	out, encErr := EncodeJSONNoEscape(payload)
 	if encErr != nil {
@@ -620,4 +750,74 @@ func (e *Engine) Mutate(ctx context.Context, input string, opts MutateOptions) (
 		out = SanitizeCompact(out)
 	}
 	return out, batchErr
+}
+
+// compactMutationOutcome distills a MutationOutcome for --format compact / llm
+// into a minimal per-step receipt (ok, op, id, status, revision) without
+// echoing full element descriptions, checklists, resources, or note histories.
+func compactMutationOutcome(op string, outcome MutationOutcome) map[string]any {
+	if !outcome.Ok {
+		rec := map[string]any{
+			"ok":     false,
+			"op":     op,
+			"errors": outcome.Errors,
+		}
+		if len(outcome.Details) > 0 {
+			rec["details"] = outcome.Details
+		}
+		return rec
+	}
+	res, ok := outcome.Result.(map[string]any)
+	if !ok {
+		return map[string]any{"ok": true, "op": op}
+	}
+	if dry, _ := res["dry_run"].(bool); dry {
+		rec := map[string]any{
+			"ok":      true,
+			"dry_run": true,
+			"op":      op,
+		}
+		for _, k := range []string{"id", "type", "title", "status", "by", "blocked_by", "author", "name", "revision"} {
+			if v, exists := res[k]; exists && v != "" {
+				rec[k] = v
+			}
+		}
+		return rec
+	}
+	if el, hasEl := res["element"].(model.Element); hasEl {
+		rec := map[string]any{
+			"ok":       true,
+			"op":       op,
+			"id":       el.ID,
+			"status":   el.Status,
+			"revision": res["revision"],
+		}
+		switch op {
+		case "create":
+			rec["title"] = el.Title
+		case "claim":
+			if el.Assignee != "" {
+				rec["assignee"] = el.Assignee
+			}
+		}
+		return rec
+	}
+	if delID, hasDel := res["deleted"].(string); hasDel {
+		return map[string]any{
+			"ok":       true,
+			"op":       op,
+			"id":       delID,
+			"revision": res["revision"],
+		}
+	}
+	if remName, hasRem := res["removed"].(string); hasRem {
+		return map[string]any{
+			"ok":       true,
+			"op":       op,
+			"id":       res["element_id"],
+			"name":     remName,
+			"revision": res["revision"],
+		}
+	}
+	return map[string]any{"ok": true, "op": op, "revision": res["revision"]}
 }

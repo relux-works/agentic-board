@@ -4,13 +4,15 @@ AXILOOM ?= axiloom
 MODULE := tools/agentic-board
 BUILD_DIR ?= bin
 FUZZTIME ?= 15s
+VERSION ?= $(shell tag=$$(git describe --tags --exact-match 2>/dev/null || true); sha=$$(git rev-parse --short=12 HEAD 2>/dev/null || true); dirty=$$(git status --porcelain 2>/dev/null | head -n 1); suf=""; if [ -n "$$dirty" ]; then suf="-dirty"; fi; if [ -n "$$tag" ]; then echo "$$tag$$suf"; elif [ -n "$$sha" ]; then echo "0.2.0+$$sha$$suf"; else echo "dev"; fi)
+LDFLAGS := -ldflags "-X main.commit=$(VERSION)"
 
 .PHONY: build test vet fuzz mutate skill-check spec-sync
 
 build:
 	mkdir -p "$(BUILD_DIR)"
-	cd "$(MODULE)" && $(GO) build -mod=readonly -o "$(abspath $(BUILD_DIR))/agentic-board" ./cmd/agentic-board
-	cd "$(MODULE)" && $(GO) build -mod=readonly -o "$(abspath $(BUILD_DIR))/agentic-board-server" ./cmd/agentic-board-server
+	cd "$(MODULE)" && $(GO) build -mod=readonly $(LDFLAGS) -o "$(abspath $(BUILD_DIR))/agentic-board" ./cmd/agentic-board
+	cd "$(MODULE)" && $(GO) build -mod=readonly $(LDFLAGS) -o "$(abspath $(BUILD_DIR))/agentic-board-server" ./cmd/agentic-board-server
 
 test:
 	cd "$(MODULE)" && $(GO) test -mod=readonly -race -count=1 ./...

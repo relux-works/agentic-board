@@ -170,6 +170,43 @@ func TestLocalBoardFullCLIWorkflowAgentAPIAndSanitization(t *testing.T) {
 		t.Fatalf("status atomic: code=%d out=%s err=%s", code, out, errOut)
 	}
 
+	// DIR-172 CLI regressions: compact m receipts, consistent authorship (never leaking OS $USER),
+	// and m create(..., checks=[...]) parity!
+	leakEnv := map[string]string{"USER": "os-user-leak"}
+	code, mCreateOut, errOut := runCLI(t, dir, leakEnv, "", "m", `create(type=task, title="DIR172 Task", desc="HIDDEN_DESC_BLOB", checks=["step 1", "step 2"])`)
+	if code != 0 || strings.Contains(mCreateOut, "HIDDEN_DESC_BLOB") || !strings.Contains(mCreateOut, `"op":"create"`) {
+		t.Fatalf("compact m create with checks failed or leaked desc: code=%d out=%s err=%s", code, mCreateOut, errOut)
+	}
+	// m 'claim(TASK-002, by="lead", note="claimed"); note(TASK-002, text="x")' --author lead
+	code, mBatchOut, errOut := runCLI(t, dir, leakEnv, "", "m", `claim(TASK-002, by="lead", note="claimed"); note(TASK-002, text="x")`, "--author", "lead")
+	if code != 0 || strings.Contains(mBatchOut, "HIDDEN_DESC_BLOB") || strings.Contains(mBatchOut, "os-user-leak") {
+		t.Fatalf("compact m claim+note batch failed: code=%d out=%s err=%s", code, mBatchOut, errOut)
+	}
+	code, showOut, errOut := runCLI(t, dir, leakEnv, "", "--json", "show", "TASK-002")
+	if code != 0 {
+		t.Fatalf("show TASK-002: code=%d err=%s", code, errOut)
+	}
+	var shown model.Element
+	if err := json.Unmarshal([]byte(showOut), &shown); err != nil || len(shown.Checklist) != 2 ||
+		len(shown.Notes) != 2 || shown.Notes[0].Author != "lead" || shown.Notes[1].Author != "lead" {
+		t.Fatalf("DIR-172 TASK-002 checklist/authorship mismatch: %+v raw=%s err=%v", shown, showOut, err)
+	}
+	// AGENTIC_BOARD_AUTHOR env propagates across batch without --author flag (still beating OS $USER!).
+	authorEnv := map[string]string{"USER": "os-user-leak", "AGENTIC_BOARD_AUTHOR": "lead"}
+	code, _, errOut = runCLI(t, dir, authorEnv, "", "m", `release(TASK-002, status=open, note="env author")`)
+	if code != 0 {
+		t.Fatalf("m release with AGENTIC_BOARD_AUTHOR failed: code=%d err=%s", code, errOut)
+	}
+	code, showOut, _ = runCLI(t, dir, authorEnv, "", "--json", "show", "TASK-002")
+	shown = model.Element{}
+	if err := json.Unmarshal([]byte(showOut), &shown); err != nil || len(shown.Notes) != 3 || shown.Notes[2].Author != "lead" {
+		t.Fatalf("AGENTIC_BOARD_AUTHOR release attribution mismatch: %+v raw=%s", shown.Notes, showOut)
+	}
+	// Explicit empty --author="" on m MUST exit 2.
+	if code, _, _ := runCLI(t, dir, leakEnv, "", "m", `note(TASK-002, text="x")`, "--author="); code != 2 {
+		t.Fatalf("m --author= exit = %d, want 2", code)
+	}
+
 	// export FILE atomic write (exact JSON without trailing newline) + import oversized & duplicate-key refusal
 	expPath := filepath.Join(dir, "snap.json")
 	code, _, errOut = runCLI(t, dir, env, "", "export", expPath)

@@ -185,6 +185,9 @@ func (s *commandRun) validate() error {
 		if err != nil {
 			return err
 		}
+		if author := f.valuePtr("author"); author != nil && strings.TrimSpace(*author) == "" {
+			return invalid("--author must not be empty")
+		}
 		if _, err := agentapi.New(nil).ValidateMutation(s.args[0], agentapi.MutateOptions{
 			Mode:    mode,
 			DryRun:  f.enabled("dry-run"),
@@ -441,11 +444,15 @@ func (s *commandRun) status(ctx context.Context, p model.DataProvider) error {
 	return s.elementAction(el, rev, err, false, s.flags.valuePtr("commit") != nil, note != nil)
 }
 
-func (s *commandRun) author() string {
+func (s *commandRun) explicitAuthor() string {
 	if author := s.flags.valuePtr("author"); author != nil {
 		return *author
 	}
-	if author := s.Env("AGENTIC_BOARD_AUTHOR"); author != "" {
+	return s.Env("AGENTIC_BOARD_AUTHOR")
+}
+
+func (s *commandRun) author() string {
+	if author := s.explicitAuthor(); author != "" {
 		return author
 	}
 	return s.Env("USER")
@@ -589,11 +596,12 @@ func (s *commandRun) agentMutate(ctx context.Context, p model.DataProvider) erro
 		return err
 	}
 	out, mutErr := agentapi.New(p).Mutate(ctx, s.args[0], agentapi.MutateOptions{
-		Mode:          mode,
-		DryRun:        s.flags.enabled("dry-run"),
-		Confirm:       s.flags.enabled("confirm"),
-		DefaultAuthor: s.author(),
-		Expected:      s.expected,
+		Mode:           mode,
+		DryRun:         s.flags.enabled("dry-run"),
+		Confirm:        s.flags.enabled("confirm"),
+		ExplicitAuthor: s.explicitAuthor(),
+		DefaultAuthor:  s.author(),
+		Expected:       s.expected,
 	})
 	if len(out) > 0 {
 		if werr := writeOutputBytes(s, out); werr != nil {
