@@ -1,5 +1,5 @@
 {
-  "board_seq": 206,
+  "board_seq": 208,
   "edges": [
     {
       "kind": "supports",
@@ -84,10 +84,10 @@
       "entity_id": "ent_3ererxnbqsp2ces6kkzjqsqwim",
       "file": "specs/SPEC-004.md",
       "key": "SPEC-004",
-      "rev_id": "rev_r4ordolnmzggeglr6npx333guu",
-      "rev_no": 4,
+      "rev_id": "rev_6hd6zustos4dqo5qooebycsv54",
+      "rev_no": 5,
       "state": "accepted",
-      "support_state": "unsupported",
+      "support_state": "supported",
       "title": "SPEC-004: Remote Wire Protocol & Server",
       "type": "spec"
     },

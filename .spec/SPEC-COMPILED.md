@@ -1,7 +1,7 @@
 # Agentic Board — Unified Compiled Specification
 
 - **Project ID:** `proj_sengezwgd2gov3hi5bu5qx3d2e`
-- **Board Sequence (`board_seq`):** `206`
+- **Board Sequence (`board_seq`):** `208`
 - **Published Nodes:** `9` (`8` support edges)
 
 ## Table of Contents
@@ -288,7 +288,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", and "MAY" in th
 
 ### SPEC-004: Remote Wire Protocol & Server
 
-- **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `1` · **Revision:** `r4` (`rev_r4ordolnmzggeglr6npx333guu`)
+- **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r5` (`rev_6hd6zustos4dqo5qooebycsv54`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `CONF-003`
 
