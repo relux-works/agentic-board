@@ -1,7 +1,7 @@
 # Agentic Board — Unified Compiled Specification
 
 - **Project ID:** `proj_sengezwgd2gov3hi5bu5qx3d2e`
-- **Board Sequence (`board_seq`):** `153`
+- **Board Sequence (`board_seq`):** `155`
 - **Published Nodes:** `9` (`8` support edges)
 
 ## Table of Contents
@@ -576,7 +576,7 @@ os.Args[1:]
 
 ### CONF-002: DataProvider & LocalFS Storage Executable Conformance Suite
 
-- **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r1` (`rev_m7kzzbcba3mq2hsk7l4rj2t77e`)
+- **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r2` (`rev_c2kwtam3l5ve352te7b4btkgt4`)
 - **Grounded On:** `SPEC-003`
 
 # CONF-002: DataProvider & LocalFS Storage Executable Conformance Suite
@@ -596,18 +596,18 @@ os.Args[1:]
 
 | Vector | Rules | Positive Case (Anti-Vacuity Witness) | Negative / Exact Refusal Case |
 | --- | --- | --- | --- |
-| `V1-Layout-Atomic-Commit` | `AB-STO-001..004` | `Init`/`Open`/`OpenOrCreate` create `0700` store & `blobs/`, `0600` `board.json`/`board.lock`/blobs; zero `.blob-transaction` or legacy pre-reboot store dirs; committed write publishes blobs before `board.json` rename + dir sync and sweeps old unreferenced blobs afterward | `Init` on existing board -> `ErrAlreadyExists`; `Open` missing dir/manifest -> `ErrNotFound`; crash before `board.json` rename preserves old rev & sweeps orphan `.tmp-*`/blobs; crash after rename preserves new rev & sweeps old blobs; missing referenced blob trips fail-closed completeness gate (`ErrStorageError`) and preserves disk state without destructive GC |
-| `V2-Locking-CAS-Context` | `AB-STO-005..006` | 24 concurrent goroutines across 2 `Store` handles + deterministic channel barrier achieve exact 1 `Claim` winner & 23 `ErrAlreadyClaimed`, and exact 1 CAS winner & 23 `ErrRevisionConflict`; subprocess holding `board.lock` releases and waiter proceeds | Subprocess holding `board.lock` causes caller with short deadline to fail with `context.DeadlineExceeded`; bounded default lock timeout (overridden small in test) returns `ErrUnavailable` |
-| `V3-Symlink-Case-Integrity` | `AB-STO-007..010` | `docs/file` and `docs/FILE` with distinct payloads coexist and round-trip losslessly on BOTH macOS APFS and Linux ext4; concurrent open reader on old blob completes intact after overwrite & GC; `Diagnose` passes when blobs match SHA-256 | Symlink dropped at `board.json`, `board.lock`, `blobs/`, or `blobs/<sha256>` refused via `os.Root`+`O_NOFOLLOW` (`ErrStorageError`/`ErrInvalidResource`) leaving outside target untouched; corrupt `board.json` or wrong `schema_version` -> `ErrStorageError`; altered blob bytes -> `Diagnose` reports `corrupt_blob` & `ReadResource`/reuse fails closed (`ErrStorageError`) |
+| `V1-Layout-Atomic-Commit` | `AB-STO-001..004` | `Init`/`Open`/`OpenOrCreate` create `0700` store & `blobs/`, `0600` `board.json`/`board.lock`/blobs; zero `.blob-transaction` or legacy pre-reboot store dirs; injectable FS event hooks prove exact ordering (`blob write -> blob sync -> blob rename -> blobs dir sync [incl. reused blobs] -> manifest bound check -> manifest write -> manifest sync -> manifest rename -> root dir sync -> full-digest completeness verify -> GC unlink`) | `Init` existing -> `ErrAlreadyExists`; `Open` missing -> `ErrNotFound`; `OpenOrCreate` project mismatch -> `ErrInvalidRequest`; serialized manifest >16 MiB -> `ErrPayloadTooLarge` pre-rename; injected failure at `root.Sync()` returns `storage_error` (`commit_uncertain:true`, preserves both generations); orphan final-name blob swept even with 0 `.tmp-*` files; missing/corrupt referenced blob enters readable degraded state on `Open` and trips fail-closed completeness gate skipping ALL GC |
+| `V2-Locking-CAS-Context` | `AB-STO-005..006` | 24 concurrent goroutines across 2 `Store` handles + deterministic channel barrier achieve exact 1 `Claim` winner & 23 `ErrAlreadyClaimed`, and exact 1 CAS winner & 23 `ErrRevisionConflict`; subprocess holding `board.lock` releases and waiter proceeds; shared digest across 2 logical resources survives removing 1 resource | Subprocess holding `board.lock` causes caller with short deadline (`OpenWithContext` / `Info` / `Create`) to fail with `context.DeadlineExceeded`; bounded default lock timeout (`DefaultLockTimeout = 10s`, overridden short in test) returns `ErrUnavailable` |
+| `V3-Symlink-Case-Integrity` | `AB-STO-007..010` | `docs/file` and `docs/FILE` with distinct payloads coexist and round-trip losslessly on BOTH macOS APFS and Linux ext4; concurrent open reader on old blob completes intact after overwrite & GC; `ReadResource` returns exact locked `Revision`; `Diagnose` passes when blobs match SHA-256 | In-root AND out-of-root symlinks (plus FIFO test where supported) dropped at `board.json`, `board.lock`, `blobs/`, or `blobs/<sha256>` refused via `Lstat`+`O_NOFOLLOW|O_NONBLOCK`+`f.Stat`+`SameFile` (`ErrStorageError`/`ErrInvalidResource`) leaving target untouched; incomplete/corrupt `board.json` (omitted `counters`/`elements` or wrong `schema_version`) -> `ErrStorageError`; altered blob bytes -> `Diagnose` reports `corrupt_blob` & completeness gate fails closed |
 | `V4-Discovery-Worktrees` | `AB-STO-012..014` | Auto-discovery from product root, nested `backend/pkg`, `.agentic-board.json` (local relative + `http://`/`https://`/`unix://`), linked Git worktrees (with and without `commondir`) | Malformed `.agentic-board.json`, unknown config field, empty `store`, or invalid `project` -> `ErrInvalidRequest`; symlinked `.git` file ignored safely; legacy pre-reboot store/config files ignored |
 
 ## 3. Bounded Fuzz & 100%-Kill Mutation Targets
 
 - **Fuzz Targets:** `FuzzDiscoverConfig` (`internal/localfs`) fuzzing `.agentic-board.json` JSON parsing and store/project validation.
-- **Mutation Targets (`mutgate` — 100% kill-rate):**
-  1. `internal/localfs/store.go`: CAS `expected != nil && *expected != rev` guard; `load()` schema version & project ID fail-closed guard; `open()` `already_exists` / `not_found` guards.
-  2. `internal/localfs/blobs.go`: blob SHA-256 regex/length check; `O_NOFOLLOW`/regular-file check; completeness gate before GC (skipping GC when a referenced blob is missing).
-  3. `internal/localfs/discover.go`: remote URL preservation check; malformed config -> `ErrInvalidRequest` check; invalid config project check.
+- **Mutation Targets (`mutgate` — non-vacuous 100% kill-rate per `CONF-001` contract):**
+  1. `internal/localfs/store.go`: CAS `expected != nil && *expected != rev` guard; commit-time `MaxJSONBytes` guard; `load()` schema version, project ID, and non-nil `Counters`/`Elements` fail-closed guards; `open()` `already_exists` / `not_found` guards.
+  2. `internal/localfs/blobs.go`: blob SHA-256 regex/length check; `Lstat` + `O_NOFOLLOW` + `SameFile` check; mandatory `blobs/` dir `Sync()` barrier (including reused blobs); full-digest completeness gate before GC (skipping GC when a referenced blob is missing or corrupted).
+  3. `internal/localfs/discover.go`: remote URL preservation check; malformed/symlinked config -> `ErrInvalidRequest` check; invalid config project check.
 
 ## 4. Approximation & Boundary Ledger
 
