@@ -1,5 +1,5 @@
 {
-  "board_seq": 162,
+  "board_seq": 164,
   "edges": [
     {
       "kind": "supports",
@@ -60,8 +60,8 @@
       "entity_id": "ent_alixfzb4ndugqmrlqwcwc6qr2y",
       "file": "specs/SPEC-001.md",
       "key": "SPEC-001",
-      "rev_id": "rev_hiz3jeb5doh5smi2k4gdq6tn7m",
-      "rev_no": 4,
+      "rev_id": "rev_3joreb5ehztmixkdu5kxwkmfbi",
+      "rev_no": 5,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-001: Agentic Board Domain & DAG Engine",
@@ -111,7 +111,7 @@
       "rev_id": "rev_jizkfju63avw4mno3kedqi5wim",
       "rev_no": 3,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-001: Domain & DAG Engine Executable Conformance Suite",
       "type": "conformance"
     },
