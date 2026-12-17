@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=SPEC-005 type=spec state=accepted rev_no=1 rev_id=rev_eju7cgeyw7zgltohpjxe6ildzu -->
+<!-- axiloom-spec-sync: key=SPEC-005 type=spec state=accepted rev_no=2 rev_id=rev_c6cdgmjyzhe5dp3apns3push5u -->
 
-> **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_eju7cgeyw7zgltohpjxe6ildzu`)
+> **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_c6cdgmjyzhe5dp3apns3push5u`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 > **Supports:** [CONF-004](./CONF-004.md)
 
@@ -22,12 +22,13 @@ This specification defines the `agentic-board` CLI command surface, configuratio
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", and "MAY" in this document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174). Every rule is tagged `decided` or `open`; implementations MUST fail closed on any `open` rule.
 
 - **`AB-CLI-001` [decided] — Complete Command Surface:** `agentic-board` MUST implement exactly the following commands (aliases in parentheses): `init`, `info`, `add`, `show` (`get`), `list` (`ls`), `update`, `status`, `claim`, `release`, `link`, `unlink`, `note`, `check`, `rm`, `resource add`, `resource link`, `resource list`, `resource get`, `resource rm`, `frontier`, `plan`, `diagnose`, `export`, `import`, `version`. Global flags (`--store`, `--project`, `--token`, `--if-match`, `--json`, `-h`/`--help`) MAY appear before or after the command.
-- **`AB-CLI-002` [decided] — Configuration Precedence:**
+- **`AB-CLI-002` [decided] — Configuration Precedence & Local Project Identity Verification:**
   - Store: `--store` flag > `AGENTIC_BOARD_STORE` env > `localfs.Discover(cwd)` (searching `.agentic-board.json`, `.agentic-board/`, and linked Git worktree common repo).
-  - Project: `--project` flag > `AGENTIC_BOARD_PROJECT` env > discovered `Project` (or `projectFromDir(cwd)` on `init` when omitted).
+  - Project: `--project` flag > `AGENTIC_BOARD_PROJECT` env > discovered `Project` (or `projectFromDir(cwd)` on `init` when omitted). When an explicit project is selected (via `--project`, `AGENTIC_BOARD_PROJECT`, or `.agentic-board.json`) against a local store, the CLI MUST verify `info.Project == selectedProject` before executing mutations and fail closed with exit `2` (`invalid_request`) on mismatch.
   - Token: `--token` flag > `AGENTIC_BOARD_TOKEN` env.
   - Note author (for `note` and `status --note`): `--author` flag > `AGENTIC_BOARD_AUTHOR` env > `USER` env.
-- **`AB-CLI-003` [decided] — Strict Flag Parsing & Presence Semantics:**
+- **`AB-CLI-003` [decided] — Pre-Open Flag Parsing & Presence Semantics:**
+  - All command-specific flag presence, choice, and mutual-exclusivity checks MUST execute BEFORE board discovery or opening any provider so malformed invocations ALWAYS exit `2` with zero provider calls.
   - Long flags MUST start with exact `"--"` (never `"---"` or more dashes); short flags are strictly `-h` and `-o`. `--` terminates flag parsing so subsequent tokens are literal positional arguments. Unknown flags or missing flag values MUST fail with exit `2`.
   - The parser MUST distinguish omitted vs explicitly provided empty values (`valuePtr(name) != nil`):
     - Explicit empty `--store=""`, `init --dir=""`, `init --project=""`, `claim --note=""`, `release --note=""`, `status --note=""`, `resource get -o=""`, `add --priority=""`, `list --type=""`, `list --status=""`, `frontier --type=""` MUST fail with exit `2` (`invalid_request`).
@@ -46,8 +47,8 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", and "MAY" in th
   - With `--json`, stdout receives a single JSON object (HTML escaping disabled) and errors write a single `model.Error` JSON object to stderr.
   - In text mode, every rendered table/field value MUST neutralize all Unicode control characters (including `ESC` `\x1b`, CR, LF, NUL, and C1 control codes `U+0080..U+009F`) via `cell()` so untrusted element titles/notes cannot inject terminal escape sequences or break columns.
   - `export -` ALWAYS emits raw snapshot JSON to stdout; `resource get <ID> <name>` to stdout (or `-o -`) ALWAYS emits raw payload bytes (even when `--json` is passed).
-  - Unusable `plan` and unhealthy `diagnose` MUST write the full structured/text report to stdout BEFORE writing the `unusable_plan` / `unhealthy_board` error to stderr and exiting `1`.
-  - `show` on an `epic` or `story` MUST include child elements rollup (`children` in JSON, `CHILDREN X/Y done` table in text) when children exist.
+  - Unusable `plan` and unhealthy `diagnose` MUST write the full structured/text report (without discarding phase/problem/cycle details on unusable plans) to stdout BEFORE writing the exact `unusable_plan` / `unhealthy_board` error to stderr and exiting `1`.
+  - `show` on an `epic` or `story` MUST include child elements rollup (`children` in JSON, `CHILDREN X/Y done` table in text) when children exist, propagating `List` errors (never silently swallowing them) and re-reading once if `Get` and `List` observe different revisions so rollups remain revision-consistent.
 - **`AB-CLI-007` [decided] — Safe Atomic File Output & Bounded Import:**
   - `export <FILE>` and `resource get <ID> <name> -o <FILE>` MUST write atomically via same-directory temp file `.agentic-board-*` (mode `0600`) -> `f.Sync()` -> `f.Close()` -> `os.Rename` -> parent dir `Sync()` so partial files never appear on failure.
   - `import <FILE|->` MUST cap JSON input at `MaxSnapshotBytes` (`32 MiB`) via `io.LimitReader`, rejecting oversized inputs with `payload_too_large` (exit `1`), and reject `null`, non-object, or trailing tokens with `invalid_request` (exit `2`).

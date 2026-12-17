@@ -1,5 +1,5 @@
 {
-  "board_seq": 149,
+  "board_seq": 151,
   "edges": [
     {
       "kind": "supports",
@@ -96,8 +96,8 @@
       "entity_id": "ent_tqpm6skl7atw4lubvjxjpcqhmy",
       "file": "specs/SPEC-005.md",
       "key": "SPEC-005",
-      "rev_id": "rev_eju7cgeyw7zgltohpjxe6ildzu",
-      "rev_no": 1,
+      "rev_id": "rev_c6cdgmjyzhe5dp3apns3push5u",
+      "rev_no": 2,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-005: CLI & Haligward v8 Skill Contract",
@@ -147,7 +147,7 @@
       "rev_id": "rev_jw3a5gjl7of3xmmmktgt3foezu",
       "rev_no": 1,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-004: CLI & Haligward v8 Skill Executable Conformance Suite",
       "type": "conformance"
     }
