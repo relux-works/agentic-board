@@ -1,5 +1,5 @@
 {
-  "board_seq": 96,
+  "board_seq": 98,
   "edges": [
     {
       "kind": "supports",
@@ -30,6 +30,11 @@
       "kind": "supports",
       "source": "SPEC-003",
       "target": "CONF-002"
+    },
+    {
+      "kind": "supports",
+      "source": "SPEC-004",
+      "target": "CONF-003"
     }
   ],
   "nodes": [
@@ -116,6 +121,18 @@
       "support_state": "supported",
       "title": "CONF-002: DataProvider & LocalFS Storage Executable Conformance Suite",
       "type": "conformance"
+    },
+    {
+      "depth": 2,
+      "entity_id": "ent_kvwzsyyxsvlrit272ckx7i2ema",
+      "file": "specs/CONF-003.md",
+      "key": "CONF-003",
+      "rev_id": "rev_xsjopnnsdl4spf4bsu3m63bbay",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "CONF-003: Remote Wire Protocol & Server Executable Conformance Suite",
+      "type": "conformance"
     }
   ],
   "project_id": "proj_sengezwgd2gov3hi5bu5qx3d2e",
@@ -124,14 +141,14 @@
   "schema": "axiloom-spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 7
+      "accepted": 8
     },
     "by_type": {
       "axiom": 1,
-      "conformance": 2,
+      "conformance": 3,
       "spec": 4
     },
-    "support_edges": 6,
-    "total_nodes": 7
+    "support_edges": 7,
+    "total_nodes": 8
   }
 }

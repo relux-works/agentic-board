@@ -2,6 +2,7 @@
 
 > **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_vc3oj63c5rslkddcfaef5phata`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
+> **Supports:** [CONF-003](./CONF-003.md)
 
 # SPEC-004: Remote Wire Protocol & Server
 
