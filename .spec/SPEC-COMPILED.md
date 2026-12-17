@@ -1,7 +1,7 @@
 # Agentic Board — Unified Compiled Specification
 
 - **Project ID:** `proj_sengezwgd2gov3hi5bu5qx3d2e`
-- **Board Sequence (`board_seq`):** `210`
+- **Board Sequence (`board_seq`):** `212`
 - **Published Nodes:** `9` (`8` support edges)
 
 ## Table of Contents
@@ -563,7 +563,7 @@ os.Args[1:]
 
 ### CONF-001: Domain & DAG Engine Executable Conformance Suite
 
-- **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r5` (`rev_qdczdxwdu5gaepopdcihyfv6pa`)
+- **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r6` (`rev_rbcwtimhzh3epxlyomkorctsqi`)
 - **Grounded On:** `SPEC-001`
 
 # CONF-001: Domain & DAG Engine Executable Conformance Suite
