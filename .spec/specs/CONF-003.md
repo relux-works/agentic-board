@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=CONF-003 type=conformance state=accepted rev_no=4 rev_id=rev_fu4kfzez3qtgpbyi34fwmr6jki -->
+<!-- axiloom-spec-sync: key=CONF-003 type=conformance state=accepted rev_no=5 rev_id=rev_56ttv3wptgdjk6nnqetrf5xf5y -->
 
-> **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r4` (`rev_fu4kfzez3qtgpbyi34fwmr6jki`)
+> **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r5` (`rev_56ttv3wptgdjk6nnqetrf5xf5y`)
 > **Grounded On:** [SPEC-004](./SPEC-004.md)
 
 # CONF-003: Remote Wire Protocol & Server Executable Conformance Suite

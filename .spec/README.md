@@ -3,7 +3,7 @@
 > Generated directly from published Axiloom `knowledge` nodes (`accepted`, `superseded`, `deprecated`, `retired`). Do not hand-edit; refresh via `axiloom spec sync --commit`.
 
 - **Project:** `Agentic Board` (`proj_sengezwgd2gov3hi5bu5qx3d2e`)
-- **Board Sequence (`board_seq`):** `214`
+- **Board Sequence (`board_seq`):** `216`
 - **Published Nodes:** `9` (`8` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
@@ -18,5 +18,5 @@
 | [SPEC-005](./specs/SPEC-005.md) | `spec` | `accepted` | `supported` | r4 (`rev_ji4c545dovvzjpaft3c54t422y`) | SPEC-005: CLI, Agent-Facing API & Haligward Skill Contract |
 | [CONF-001](./specs/CONF-001.md) | `conformance` | `accepted` | `supported` | r6 (`rev_rbcwtimhzh3epxlyomkorctsqi`) | CONF-001: Domain & DAG Engine Executable Conformance Suite |
 | [CONF-002](./specs/CONF-002.md) | `conformance` | `accepted` | `supported` | r5 (`rev_jufkbba6iqkf7hvutnztbnimwu`) | CONF-002: DataProvider & LocalFS Storage Executable Conformance Suite |
-| [CONF-003](./specs/CONF-003.md) | `conformance` | `accepted` | `unsupported` | r4 (`rev_fu4kfzez3qtgpbyi34fwmr6jki`) | CONF-003: Remote Wire Protocol & Server Executable Conformance Suite |
+| [CONF-003](./specs/CONF-003.md) | `conformance` | `accepted` | `supported` | r5 (`rev_56ttv3wptgdjk6nnqetrf5xf5y`) | CONF-003: Remote Wire Protocol & Server Executable Conformance Suite |
 | [CONF-004](./specs/CONF-004.md) | `conformance` | `accepted` | `unsupported` | r3 (`rev_hwzxqiqcfjzfe7zo5ycyuvoe6y`) | CONF-004: CLI & Haligward v8 Skill Executable Conformance Suite |

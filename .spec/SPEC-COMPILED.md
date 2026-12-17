@@ -1,7 +1,7 @@
 # Agentic Board — Unified Compiled Specification
 
 - **Project ID:** `proj_sengezwgd2gov3hi5bu5qx3d2e`
-- **Board Sequence (`board_seq`):** `214`
+- **Board Sequence (`board_seq`):** `216`
 - **Published Nodes:** `9` (`8` support edges)
 
 ## Table of Contents
@@ -651,7 +651,7 @@ os.Args[1:]
 
 ### CONF-003: Remote Wire Protocol & Server Executable Conformance Suite
 
-- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r4` (`rev_fu4kfzez3qtgpbyi34fwmr6jki`)
+- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r5` (`rev_56ttv3wptgdjk6nnqetrf5xf5y`)
 - **Grounded On:** `SPEC-004`
 
 # CONF-003: Remote Wire Protocol & Server Executable Conformance Suite
