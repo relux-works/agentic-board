@@ -1,5 +1,5 @@
 {
-  "board_seq": 216,
+  "board_seq": 218,
   "edges": [
     {
       "kind": "supports",
@@ -144,11 +144,11 @@
       "entity_id": "ent_bc4dcvjbfgg3ozzw7bagxrywby",
       "file": "specs/CONF-004.md",
       "key": "CONF-004",
-      "rev_id": "rev_hwzxqiqcfjzfe7zo5ycyuvoe6y",
-      "rev_no": 3,
+      "rev_id": "rev_njnbvbmlvm5kifhg4myx6pw35u",
+      "rev_no": 4,
       "state": "accepted",
-      "support_state": "unsupported",
-      "title": "CONF-004: CLI & Haligward v8 Skill Executable Conformance Suite",
+      "support_state": "supported",
+      "title": "CONF-004: CLI, Agent-Facing API & Haligward Skill Executable Conformance Suite",
       "type": "conformance"
     }
   ],
