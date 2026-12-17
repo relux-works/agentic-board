@@ -1,0 +1,69 @@
+{
+  "board_seq": 80,
+  "edges": [
+    {
+      "kind": "supports",
+      "source": "AXIOM-001",
+      "target": "SPEC-001"
+    },
+    {
+      "kind": "supports",
+      "source": "SPEC-001",
+      "target": "CONF-001"
+    }
+  ],
+  "nodes": [
+    {
+      "depth": 0,
+      "entity_id": "ent_2i7d2mkjamkexii4h5lcwi3oma",
+      "file": "specs/AXIOM-001.md",
+      "key": "AXIOM-001",
+      "rev_id": "rev_bjt55vxmdrg3lgsfmiigufwlhy",
+      "rev_no": 3,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "AXIOM-001: Lightweight Product-Level DAG & Dual-Mode DataProvider Principle",
+      "type": "axiom"
+    },
+    {
+      "depth": 1,
+      "entity_id": "ent_alixfzb4ndugqmrlqwcwc6qr2y",
+      "file": "specs/SPEC-001.md",
+      "key": "SPEC-001",
+      "rev_id": "rev_rboiebvdrdz345wtyiwmmzfqfq",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "unsupported",
+      "title": "SPEC-001: Swarma Board Core Engine, Unified DataProvider, CLI & Haligward Skill Contract (v2)",
+      "type": "spec"
+    },
+    {
+      "depth": 2,
+      "entity_id": "ent_65hvyeiqnxh4q6xtnkt76mcori",
+      "file": "specs/CONF-001.md",
+      "key": "CONF-001",
+      "rev_id": "rev_s2ykrtwrleas3a5zv3246e4i34",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "unsupported",
+      "title": "CONF-001: Swarma Board v2 Executable Conformance Vector Suite",
+      "type": "conformance"
+    }
+  ],
+  "project_id": "proj_sengezwgd2gov3hi5bu5qx3d2e",
+  "project_name": "Agentic Board",
+  "project_slug": "agentic-board",
+  "schema": "axiloom-spec-graph/v2",
+  "stats": {
+    "by_state": {
+      "accepted": 3
+    },
+    "by_type": {
+      "axiom": 1,
+      "conformance": 1,
+      "spec": 1
+    },
+    "support_edges": 2,
+    "total_nodes": 3
+  }
+}
