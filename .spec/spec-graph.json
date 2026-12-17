@@ -1,10 +1,15 @@
 {
-  "board_seq": 82,
+  "board_seq": 84,
   "edges": [
     {
       "kind": "supports",
       "source": "AXIOM-001",
       "target": "SPEC-001"
+    },
+    {
+      "kind": "supports",
+      "source": "AXIOM-001",
+      "target": "SPEC-003"
     },
     {
       "kind": "supports",
@@ -38,6 +43,18 @@
       "type": "spec"
     },
     {
+      "depth": 1,
+      "entity_id": "ent_s7ar2j3reqhjcaodo2p4wdn37u",
+      "file": "specs/SPEC-003.md",
+      "key": "SPEC-003",
+      "rev_id": "rev_kqf67uqv43zp5krisxkcb343pi",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "SPEC-002: DataProvider Interface & LocalFS Storage",
+      "type": "spec"
+    },
+    {
       "depth": 2,
       "entity_id": "ent_65hvyeiqnxh4q6xtnkt76mcori",
       "file": "specs/CONF-001.md",
@@ -56,14 +73,14 @@
   "schema": "axiloom-spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 3
+      "accepted": 4
     },
     "by_type": {
       "axiom": 1,
       "conformance": 1,
-      "spec": 1
+      "spec": 2
     },
-    "support_edges": 2,
-    "total_nodes": 3
+    "support_edges": 3,
+    "total_nodes": 4
   }
 }
