@@ -1,7 +1,7 @@
 # Agentic Board — Unified Compiled Specification
 
 - **Project ID:** `proj_sengezwgd2gov3hi5bu5qx3d2e`
-- **Board Sequence (`board_seq`):** `204`
+- **Board Sequence (`board_seq`):** `206`
 - **Published Nodes:** `9` (`8` support edges)
 
 ## Table of Contents
@@ -172,7 +172,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", and "MAY" in th
 
 ### SPEC-003: DataProvider Interface & LocalFS Storage
 
-- **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `1` · **Revision:** `r5` (`rev_bavlv374e274ycxla3lsmsknpm`)
+- **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r6` (`rev_tdsx5qs3gthpv77o3bvmd7qghu`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `CONF-002`
 

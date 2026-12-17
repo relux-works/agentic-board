@@ -1,5 +1,5 @@
 {
-  "board_seq": 204,
+  "board_seq": 206,
   "edges": [
     {
       "kind": "supports",
@@ -72,10 +72,10 @@
       "entity_id": "ent_s7ar2j3reqhjcaodo2p4wdn37u",
       "file": "specs/SPEC-003.md",
       "key": "SPEC-003",
-      "rev_id": "rev_bavlv374e274ycxla3lsmsknpm",
-      "rev_no": 5,
+      "rev_id": "rev_tdsx5qs3gthpv77o3bvmd7qghu",
+      "rev_no": 6,
       "state": "accepted",
-      "support_state": "unsupported",
+      "support_state": "supported",
       "title": "SPEC-003: DataProvider Interface & LocalFS Storage",
       "type": "spec"
     },
