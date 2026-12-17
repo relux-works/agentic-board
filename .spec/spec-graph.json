@@ -1,5 +1,5 @@
 {
-  "board_seq": 183,
+  "board_seq": 185,
   "edges": [
     {
       "kind": "supports",
@@ -72,8 +72,8 @@
       "entity_id": "ent_s7ar2j3reqhjcaodo2p4wdn37u",
       "file": "specs/SPEC-003.md",
       "key": "SPEC-003",
-      "rev_id": "rev_ncnbpdatw7wbj3ej5n56yudsnu",
-      "rev_no": 4,
+      "rev_id": "rev_bavlv374e274ycxla3lsmsknpm",
+      "rev_no": 5,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-003: DataProvider Interface & LocalFS Storage",
@@ -123,7 +123,7 @@
       "rev_id": "rev_7dezkklupftrm6wzqfl7mphqba",
       "rev_no": 3,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-002: DataProvider & LocalFS Storage Executable Conformance Suite",
       "type": "conformance"
     },
