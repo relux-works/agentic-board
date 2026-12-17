@@ -1,7 +1,7 @@
 # Agentic Board — Unified Compiled Specification
 
 - **Project ID:** `proj_sengezwgd2gov3hi5bu5qx3d2e`
-- **Board Sequence (`board_seq`):** `201`
+- **Board Sequence (`board_seq`):** `204`
 - **Published Nodes:** `9` (`8` support edges)
 
 ## Table of Contents
@@ -48,7 +48,7 @@ Agentic Board (`github.com/relux-works/agentic-board`) MUST exist solely as a li
 
 ### SPEC-001: Agentic Board Domain & DAG Engine
 
-- **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `1` · **Revision:** `r6` (`rev_t3toeneqer6hugepiinqzzszeq`)
+- **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r8` (`rev_rdo3z4mjkao6siqwvtudjnwhm4`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `CONF-001`
 
