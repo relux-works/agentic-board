@@ -2,6 +2,7 @@
 
 > **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_eju7cgeyw7zgltohpjxe6ildzu`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
+> **Supports:** [CONF-004](./CONF-004.md)
 
 # SPEC-005: CLI & Haligward v8 Skill Contract
 

@@ -1,5 +1,5 @@
 {
-  "board_seq": 98,
+  "board_seq": 100,
   "edges": [
     {
       "kind": "supports",
@@ -35,6 +35,11 @@
       "kind": "supports",
       "source": "SPEC-004",
       "target": "CONF-003"
+    },
+    {
+      "kind": "supports",
+      "source": "SPEC-005",
+      "target": "CONF-004"
     }
   ],
   "nodes": [
@@ -133,6 +138,18 @@
       "support_state": "supported",
       "title": "CONF-003: Remote Wire Protocol & Server Executable Conformance Suite",
       "type": "conformance"
+    },
+    {
+      "depth": 2,
+      "entity_id": "ent_bc4dcvjbfgg3ozzw7bagxrywby",
+      "file": "specs/CONF-004.md",
+      "key": "CONF-004",
+      "rev_id": "rev_jw3a5gjl7of3xmmmktgt3foezu",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "CONF-004: CLI & Haligward v8 Skill Executable Conformance Suite",
+      "type": "conformance"
     }
   ],
   "project_id": "proj_sengezwgd2gov3hi5bu5qx3d2e",
@@ -141,14 +158,14 @@
   "schema": "axiloom-spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 8
+      "accepted": 9
     },
     "by_type": {
       "axiom": 1,
-      "conformance": 3,
+      "conformance": 4,
       "spec": 4
     },
-    "support_edges": 7,
-    "total_nodes": 8
+    "support_edges": 8,
+    "total_nodes": 9
   }
 }
