@@ -1,13 +1,13 @@
 # Agentic Board — Unified Compiled Specification
 
 - **Project ID:** `proj_sengezwgd2gov3hi5bu5qx3d2e`
-- **Board Sequence (`board_seq`):** `196`
+- **Board Sequence (`board_seq`):** `201`
 - **Published Nodes:** `9` (`8` support edges)
 
 ## Table of Contents
 
 - **1. Root Axioms (Foundational Invariants)**
-  - [`AXIOM-001` — AXIOM-001: Lightweight Product-Level DAG & Dual-Mode DataProvider Principle](./specs/AXIOM-001.md) (`accepted`)
+  - [`AXIOM-001` — ](./specs/AXIOM-001.md) (`accepted`)
 - **3. Normative Specifications (RFC 2119 / RFC 8174)**
   - [`SPEC-001` — SPEC-001: Agentic Board Domain & DAG Engine](./specs/SPEC-001.md) (`accepted`)
   - [`SPEC-003` — SPEC-003: DataProvider Interface & LocalFS Storage](./specs/SPEC-003.md) (`accepted`)
@@ -23,24 +23,24 @@
 
 ## 1. Root Axioms (Foundational Invariants)
 
-### AXIOM-001: Lightweight Product-Level DAG & Dual-Mode DataProvider Principle
+### 
 
-- **Key:** `AXIOM-001` · **Type:** `axiom` · **State:** `accepted` · **Support:** `supported` · **Depth:** `0` · **Revision:** `r3` (`rev_bjt55vxmdrg3lgsfmiigufwlhy`)
+- **Key:** `AXIOM-001` · **Type:** `axiom` · **State:** `accepted` · **Support:** `supported` · **Depth:** `0` · **Revision:** `r5` (`rev_m6qgz3np4nwnvgreyywrue3y7e`)
 - **Supports:** `SPEC-001`, `SPEC-003`, `SPEC-004`, `SPEC-005`
 
 # AXIOM-001: Lightweight Product-Level DAG & Dual-Mode DataProvider Principle
 
 ## Statement
 
-Agentic Board (`github.com/relux-works/agentic-board`) MUST exist solely as a lightweight, stdlib-only Go 1.25.5+ project-management DAG tool and Lead-per-project Haligward v8 skill for coordinating work across one or more repositories and parallel Git worktrees behind a single unified `DataProvider` contract.
+Agentic Board (`github.com/relux-works/agentic-board`) MUST exist solely as a lightweight, stdlib-first Go 1.25.5+ project-management DAG tool and Lead-per-project Haligward skill (`schema_version: 9`) for coordinating work across one or more repositories and parallel Git worktrees behind a single unified `DataProvider` contract, exposing both ergonomic subcommands and the 3-layer Agent-Facing API (`q`, `m`, `grep`, `schema()`, `guide()`).
 
 ## Core Axioms
 
-1. **Single Purpose (Zero Session, Spawn, or Scheduler Bloat):** Agentic Board owns project DAG state (`epic`, `story`, `task`, `bug`), dependency edges, notes, checklists, resource attachments, and deterministic planning (`frontier`, topological `plan`, critical path, `diagnose`). Agent runtimes, supervised session hosts, process spawners, schedulers, model registries, and profile curators are strictly out of scope and MAY be referenced only as abstract external callers.
-2. **Unified `DataProvider` Abstraction (Strict Local + Remote Parity):** Storage topology is an implementation detail behind one minimal 22-method `DataProvider` interface. Local mode (`LocalProvider` over `.agentic-board/`) MUST operate out of the box on macOS and Linux with zero external daemons, using OS file locking (`flock`/`fcntl`), ordered atomic persistence without application-level WALs/journals, symlink-safe root containment (`os.Root` + `O_NOFOLLOW`), and optimistic CAS revisions. Remote mode (`RemoteProvider` + `agentic-board-server`) MUST expose the exact same semantic contract over loopback/authenticated HTTP and Unix-domain sockets (`0600`).
+1. **Single Purpose (Zero Session, Spawn, or Scheduler Bloat):** Agentic Board owns project DAG state (`epic`, `story`, `task`, `bug`), dependency edges, notes, checklists, resource attachments, deterministic planning (`frontier`, topological `plan`, critical path, `diagnose`), and token-efficient agent query/search/mutation access (`q`, `m`, `grep`). Agent runtimes, supervised session hosts, process spawners, schedulers, model registries, and profile curators are strictly out of scope and MAY be referenced only as abstract external callers.
+2. **Unified `DataProvider` Abstraction (Strict Local + Remote Parity):** Storage topology is an implementation detail behind one minimal 22-method `DataProvider` interface. Local mode (`LocalProvider` over `.agentic-board/`) MUST operate out of the box on macOS and Linux with zero external daemons, using OS file locking (`flock`/`fcntl`), ordered atomic persistence without application-level WALs/journals, symlink-safe root containment (`os.Root` + `O_NOFOLLOW`), and optimistic CAS revisions. Remote mode (`RemoteProvider` + `agentic-board-server`) MUST expose the exact same semantic contract over loopback/authenticated HTTP and Unix-domain sockets (`0600`). The 3-layer Agent-Facing API (`q`, `m`, `grep`) MUST execute purely over `DataProvider` with identical results across local, HTTP, and Unix backends.
 3. **Product-Level Multi-Repo Worktree Coordination:** One product-level board MUST cleanly coordinate multiple sibling repositories (for example, `backend/` and `frontend/`) with cross-repo `blocked_by` edges, optional `repo`/`branch`/`commit_sha` fields, shared file/link resource attachments, and zero-flag auto-discovery across nested subdirectories and linked Git worktrees.
 4. **Lead-Per-Project Standard Dev Workflow:** One Lead owns the product DAG and shared contracts and delegates independent tasks to external workers operating in isolated Git worktrees using standard Git hygiene (signed commits, tests, review, clean merges). Agentic Board MUST NOT invent custom runtime orchestration or worker-launching ceremonies.
-5. **Stdlib-Only Go & Evidence-First Verification:** Agentic Board MUST maintain zero third-party Go dependencies (`go.mod` stdlib-only), ship a valid schema-8 `agent-skill.json` + `SKILL.md` + `references/` buildable offline via Haligward `go-v1`, and verify all public contracts through executable Local-vs-Remote differential conformance suites, race-enabled deterministic tests (`< 30s`), bounded native Go fuzzers, targeted native Go mutation gates (100% kill-rate on critical guards), and Real-Seam CLI/daemon smoke tests.
+5. **Stdlib-First Go & Evidence-First Verification:** Agentic Board MUST maintain zero third-party runtime dependencies — permitting ONLY the first-party public module `github.com/relux-works/skill-agent-facing-api/agentquery v1.8.0` (whose root package imports only the Go standard library; `cobraext` MUST NOT be imported) — ship a valid schema-9 `agent-skill.json` + `SKILL.md` + `references/` buildable via Haligward `go-v1`, and verify all public contracts through executable Local-vs-Remote differential conformance suites, race-enabled deterministic tests (`< 30s`), bounded native Go fuzzers, targeted native Go mutation gates (100% kill-rate on critical guards), and Real-Seam CLI/daemon smoke tests.
 
 ---
 
@@ -48,7 +48,7 @@ Agentic Board (`github.com/relux-works/agentic-board`) MUST exist solely as a li
 
 ### SPEC-001: Agentic Board Domain & DAG Engine
 
-- **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r6` (`rev_t3toeneqer6hugepiinqzzszeq`)
+- **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `1` · **Revision:** `r6` (`rev_t3toeneqer6hugepiinqzzszeq`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `CONF-001`
 
@@ -172,7 +172,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", and "MAY" in th
 
 ### SPEC-003: DataProvider Interface & LocalFS Storage
 
-- **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r5` (`rev_bavlv374e274ycxla3lsmsknpm`)
+- **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `1` · **Revision:** `r5` (`rev_bavlv374e274ycxla3lsmsknpm`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `CONF-002`
 
@@ -288,7 +288,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", and "MAY" in th
 
 ### SPEC-004: Remote Wire Protocol & Server
 
-- **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r4` (`rev_r4ordolnmzggeglr6npx333guu`)
+- **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `1` · **Revision:** `r4` (`rev_r4ordolnmzggeglr6npx333guu`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `CONF-003`
 
@@ -406,7 +406,7 @@ Incoming HTTP Request
 
 ### SPEC-005: CLI & Haligward v8 Skill Contract
 
-- **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r3` (`rev_wt4dgeskpddixxdbm5745yoas4`)
+- **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `1` · **Revision:** `r3` (`rev_wt4dgeskpddixxdbm5745yoas4`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `CONF-004`
 
@@ -535,7 +535,7 @@ os.Args[1:]
 
 ### CONF-001: Domain & DAG Engine Executable Conformance Suite
 
-- **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r5` (`rev_qdczdxwdu5gaepopdcihyfv6pa`)
+- **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r5` (`rev_qdczdxwdu5gaepopdcihyfv6pa`)
 - **Grounded On:** `SPEC-001`
 
 # CONF-001: Domain & DAG Engine Executable Conformance Suite
@@ -581,7 +581,7 @@ os.Args[1:]
 
 ### CONF-002: DataProvider & LocalFS Storage Executable Conformance Suite
 
-- **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r4` (`rev_tfs5yqfk6gfurvncitj3ghhtzm`)
+- **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r4` (`rev_tfs5yqfk6gfurvncitj3ghhtzm`)
 - **Grounded On:** `SPEC-003`
 
 # CONF-002: DataProvider & LocalFS Storage Executable Conformance Suite
@@ -623,7 +623,7 @@ os.Args[1:]
 
 ### CONF-003: Remote Wire Protocol & Server Executable Conformance Suite
 
-- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r4` (`rev_fu4kfzez3qtgpbyi34fwmr6jki`)
+- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r4` (`rev_fu4kfzez3qtgpbyi34fwmr6jki`)
 - **Grounded On:** `SPEC-004`
 
 # CONF-003: Remote Wire Protocol & Server Executable Conformance Suite
@@ -667,7 +667,7 @@ os.Args[1:]
 
 ### CONF-004: CLI & Haligward v8 Skill Executable Conformance Suite
 
-- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r3` (`rev_hwzxqiqcfjzfe7zo5ycyuvoe6y`)
+- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r3` (`rev_hwzxqiqcfjzfe7zo5ycyuvoe6y`)
 - **Grounded On:** `SPEC-005`
 
 # CONF-004: CLI & Haligward v8 Skill Executable Conformance Suite

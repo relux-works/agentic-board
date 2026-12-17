@@ -1,5 +1,5 @@
 {
-  "board_seq": 196,
+  "board_seq": 201,
   "edges": [
     {
       "kind": "supports",
@@ -48,11 +48,11 @@
       "entity_id": "ent_2i7d2mkjamkexii4h5lcwi3oma",
       "file": "specs/AXIOM-001.md",
       "key": "AXIOM-001",
-      "rev_id": "rev_bjt55vxmdrg3lgsfmiigufwlhy",
-      "rev_no": 3,
+      "rev_id": "rev_m6qgz3np4nwnvgreyywrue3y7e",
+      "rev_no": 5,
       "state": "accepted",
       "support_state": "supported",
-      "title": "AXIOM-001: Lightweight Product-Level DAG & Dual-Mode DataProvider Principle",
+      "title": "",
       "type": "axiom"
     },
     {
@@ -63,7 +63,7 @@
       "rev_id": "rev_t3toeneqer6hugepiinqzzszeq",
       "rev_no": 6,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "SPEC-001: Agentic Board Domain & DAG Engine",
       "type": "spec"
     },
@@ -75,7 +75,7 @@
       "rev_id": "rev_bavlv374e274ycxla3lsmsknpm",
       "rev_no": 5,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "SPEC-003: DataProvider Interface & LocalFS Storage",
       "type": "spec"
     },
@@ -87,7 +87,7 @@
       "rev_id": "rev_r4ordolnmzggeglr6npx333guu",
       "rev_no": 4,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "SPEC-004: Remote Wire Protocol & Server",
       "type": "spec"
     },
@@ -99,7 +99,7 @@
       "rev_id": "rev_wt4dgeskpddixxdbm5745yoas4",
       "rev_no": 3,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "SPEC-005: CLI & Haligward v8 Skill Contract",
       "type": "spec"
     },
@@ -111,7 +111,7 @@
       "rev_id": "rev_qdczdxwdu5gaepopdcihyfv6pa",
       "rev_no": 5,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-001: Domain & DAG Engine Executable Conformance Suite",
       "type": "conformance"
     },
@@ -123,7 +123,7 @@
       "rev_id": "rev_tfs5yqfk6gfurvncitj3ghhtzm",
       "rev_no": 4,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-002: DataProvider & LocalFS Storage Executable Conformance Suite",
       "type": "conformance"
     },
@@ -135,7 +135,7 @@
       "rev_id": "rev_fu4kfzez3qtgpbyi34fwmr6jki",
       "rev_no": 4,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-003: Remote Wire Protocol & Server Executable Conformance Suite",
       "type": "conformance"
     },
@@ -147,7 +147,7 @@
       "rev_id": "rev_hwzxqiqcfjzfe7zo5ycyuvoe6y",
       "rev_no": 3,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-004: CLI & Haligward v8 Skill Executable Conformance Suite",
       "type": "conformance"
     }
