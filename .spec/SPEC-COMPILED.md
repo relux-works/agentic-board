@@ -1,7 +1,7 @@
 # Agentic Board — Unified Compiled Specification
 
 - **Project ID:** `proj_sengezwgd2gov3hi5bu5qx3d2e`
-- **Board Sequence (`board_seq`):** `176`
+- **Board Sequence (`board_seq`):** `178`
 - **Published Nodes:** `9` (`8` support edges)
 
 ## Table of Contents
@@ -667,7 +667,7 @@ os.Args[1:]
 
 ### CONF-004: CLI & Haligward v8 Skill Executable Conformance Suite
 
-- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r2` (`rev_vk4kak2nkls2z25jecw3oeb55m`)
+- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r3` (`rev_hwzxqiqcfjzfe7zo5ycyuvoe6y`)
 - **Grounded On:** `SPEC-005`
 
 # CONF-004: CLI & Haligward v8 Skill Executable Conformance Suite
@@ -689,7 +689,7 @@ os.Args[1:]
 
 | Vector | Rules | Positive Case (Anti-Vacuity Witness) | Negative / Exact Refusal Case |
 | --- | --- | --- | --- |
-| `V1-Commands-Flags-Presence` | `AB-CLI-001..004` | All 25 commands/subcommands + `get`/`ls` aliases; global/env/discovery precedence (`AGENTIC_BOARD_*`); local `--project` identity match check; `--` literal separator; `status --commit --note --author` atomic bump; `update --desc= --parent=` clear; `--if-match 7` / `rev-7` / `"rev-7"` | All malformed invocations fail with exit `2` and ZERO provider/discovery calls: extra dashes `---desc`; explicit empty `--store=""`, `init --dir=""`, `init --project=""`, `claim --note=""`, `release --note=""`, `status --note=""`, `resource get -o=""`; bare `update TASK-001` (0 flags); `plan --phase 1 --critical-path`; `list --blocked --unblocked`; `--if-match '"7"'` / `bad`; local `--project` mismatch |
+| `V1-Commands-Flags-Presence` | `AB-CLI-001..004` | All 25 commands/subcommands + `get`/`ls` aliases; global/env/discovery precedence (`AGENTIC_BOARD_*`); local `--project` identity match check; `--` literal separator; `status --commit --note --author` atomic bump; `update --desc= --parent=` clear; `--if-match 7` / `rev-7` / `"rev-7"` | Syntactically malformed invocations fail with exit `2` and ZERO discovery/provider calls: extra dashes `---desc`; explicit empty `--store=""`, `init --dir=""`, `init --project=""`, `claim --note=""`, `release --note=""`, `status --note=""`, `resource get -o=""`; bare `update TASK-001` (0 flags); `plan --phase 1 --critical-path`; `list --blocked --unblocked`; `--if-match '"7"'` / `bad`. Separately, a syntactically valid `--project` mismatch against a local store fails post-open / pre-mutation with exit `2` and ZERO mutations |
 | `V2-Exits-Output-Files` | `AB-CLI-005..007` | Exit `0` success & help; `--json` stdout/stderr objects; `cell()` replaces `ESC`/`\n`/control chars in text mode; `export FILE` & `resource get -o FILE` atomic temp+sync+rename+dir-sync; `show` revision-consistent child rollup (propagating `List` errors); `resource get` stdout emits raw bytes even under `--json` | Exit `1` (`storage_error`, `transport_error`, `payload_too_large`, `unusable_plan`, `unhealthy_board`), exit `2` (`invalid_*`, usage), exit `3` (`unauthorized`, `forbidden`), exit `4` (`not_found`, `already_*`, `blocked`, `dependency_*`, `revision_conflict`); `import` >32 MiB -> exit `1` `payload_too_large`; unusable `plan` (retaining full phases/cycles/problems) & unhealthy `diagnose` emit report to stdout AND exact sentinel error to stderr before exit `1` |
 | `V3-Skill-Branding-RealSeam` | `AB-CLI-008..011` | `haligward skill check .` (`ok:true`, `issues:[]`, `quick_validate:0`) PLUS independent manifest assertions (exact command names `agentic-board`/`agentic-board-server`, `build_roots: ["tools/agentic-board"]`, includes, `cmd/mutgate/**` exclusion, `AGENTIC_BOARD_*` env caps, stdlib-only `go.mod`); canonical `Makefile build` produces standalone arm64 binaries; Real-Seam smoke verifies localfs multi-worktree flow, HTTP auth positive, Unix socket flow, resource attach/get, plan/frontier/diagnose | Tracked path + content brand hygiene scan -> `0` legacy hits; zero third-party deps in `go.mod`; Real-Seam HTTP missing/wrong token -> exit `3` `unauthorized`; Real-Seam stale `--if-match` -> exit `4` `revision_conflict`; Real-Seam blocked claim -> exit `4` `blocked` |
 
