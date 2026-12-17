@@ -1,5 +1,5 @@
 {
-  "board_seq": 84,
+  "board_seq": 86,
   "edges": [
     {
       "kind": "supports",
@@ -35,8 +35,8 @@
       "entity_id": "ent_alixfzb4ndugqmrlqwcwc6qr2y",
       "file": "specs/SPEC-001.md",
       "key": "SPEC-001",
-      "rev_id": "rev_4bfkmwdzad6vynwuswyjdx3o74",
-      "rev_no": 2,
+      "rev_id": "rev_pobjwixve72fv4avl6van76r3e",
+      "rev_no": 3,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-001: Agentic Board Domain & DAG Engine",

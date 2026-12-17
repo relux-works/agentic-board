@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=SPEC-001 type=spec state=accepted rev_no=2 rev_id=rev_4bfkmwdzad6vynwuswyjdx3o74 -->
+<!-- axiloom-spec-sync: key=SPEC-001 type=spec state=accepted rev_no=3 rev_id=rev_pobjwixve72fv4avl6van76r3e -->
 
-> **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_4bfkmwdzad6vynwuswyjdx3o74`)
+> **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_pobjwixve72fv4avl6van76r3e`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 > **Supports:** [CONF-001](./CONF-001.md)
 
@@ -10,12 +10,12 @@
 
 This specification defines the authoritative domain model, element hierarchy, closed 6-state finite state machine (FSM), DAG acyclicity invariants, atomic `Claim`/`Release` semantics, deterministic `Plan`/`Frontier`/`Diagnose` algorithms, resource validation rules, snapshot `Export`/`Import` invariants, optimistic CAS `Revision` semantics, and closed typed sentinel error contract for Agentic Board (`github.com/relux-works/agentic-board`).
 
-**Scope:** Pure domain engine (`internal/model` and `internal/domain`) executing identically above any conforming `StorageBackend` and exposed through `DataProvider` (`SPEC-002`).
+**Scope:** Pure domain engine (`internal/model` and `internal/domain`) executing identically above any conforming `StorageBackend` and exposed through `DataProvider` (`SPEC-003`).
 
 **Explicit Non-Goals (Out of Scope):**
-- Filesystem storage layout, OS locking, and board discovery (`SPEC-002`).
-- HTTP/Unix wire framing, server lifecycle, and bearer authentication (`SPEC-003`).
-- CLI argument parsing, formatting, exit rendering, and skill packaging (`SPEC-004`).
+- Filesystem storage layout, OS locking, and board discovery (`SPEC-003`).
+- HTTP/Unix wire framing, server lifecycle, and bearer authentication (`SPEC-004`).
+- CLI argument parsing, formatting, exit rendering, and skill packaging (`SPEC-005`).
 - External agent runtimes, supervised session hosts, process spawners, schedulers, and profile curators (abstract external callers only; e.g., a session host or developer shell invokes the CLI or `DataProvider`).
 
 ## 2. Terminology & Numbered Rule Inventory
@@ -100,7 +100,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", and "MAY" in th
 - **Bounded Memory & CPU:** Element counts (`10000`), single resource sizes (`16 MiB`), snapshot total blob bytes (`24 MiB`), name lengths (`255 B`), and link URIs (`2048 B`) are capped prior to costly allocation or graph validation.
 - **Scheme & Path Smuggling Refusal:** Rejecting relative URIs with `:` in the first segment blocks `javascript:`, `data:`, and Windows drive-path smuggling; strict POSIX canonical path validation blocks `..`, `.`, `\`, leading/trailing whitespace, NUL, and control characters before storage access.
 - **No Silent Repair:** `Import`, `List`, `Frontier`, `Claim`, `Release`, and `Link` fail closed on invalid enum values, cross-project snapshots, and mismatched SHA-256 digests instead of silently dropping or coercing data.
-- **Out of Scope:** The domain engine trusts the `StorageBackend` to enforce mutual exclusion and crash-safe persistence (`SPEC-002`) and the transport server to authenticate callers (`SPEC-003`).
+- **Out of Scope:** The domain engine trusts the `StorageBackend` to enforce mutual exclusion and crash-safe persistence (`SPEC-003`) and the transport server to authenticate callers (`SPEC-004`).
 
 ## 6. Conformance Matrix & Verification Gates
 
