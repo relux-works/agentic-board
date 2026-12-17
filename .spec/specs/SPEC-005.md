@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=SPEC-005 type=spec state=accepted rev_no=5 rev_id=rev_ezu7abo7wpuo6c6gnlvwjp5hv4 -->
+<!-- axiloom-spec-sync: key=SPEC-005 type=spec state=accepted rev_no=6 rev_id=rev_euzprueqxaxjfn6alvqe6hyxye -->
 
-> **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r5` (`rev_ezu7abo7wpuo6c6gnlvwjp5hv4`)
+> **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r6` (`rev_euzprueqxaxjfn6alvqe6hyxye`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 > **Supports:** [CONF-004](./CONF-004.md)
 
@@ -99,8 +99,8 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", and "MAY" in th
   - Resource read bounds & concurrent-replacement safety:
     - MUST NOT call `ReadResource` when `--file` glob excludes both the virtual path `elements/<ID>/resources/<name>` and its basename.
     - Enforce `MaxGrepFileBytes = 256 KiB` per file resource and `MaxGrepTotalBlobBytes = 4 MiB` aggregate read bytes per `grep` invocation.
-    - Before calling `ReadResource`, skip metadata entries with `Kind != file` or `Size > MaxGrepFileBytes` or when remaining aggregate budget is `0`.
-    - On `ReadResource`: ALWAYS close any returned `io.ReadCloser`; if `ErrNotFound` is returned due to concurrent deletion/replacement, skip cleanly; recheck returned `res.Kind == file` and `res.Size <= MaxGrepFileBytes`; cap actual stream consumption via `io.LimitReader(rc, min(MaxGrepFileBytes, remaining)+1)`; charge all actually read bytes (including skipped binary/non-UTF-8 payloads) against the `4 MiB` aggregate budget; if actual read bytes exceed `MaxGrepFileBytes` (concurrent replacement) or exceed remaining budget, discard partial bytes and skip deterministically (stopping further blob fetches once budget reaches `0`); skip payloads containing NUL (`0x00`) or invalid UTF-8 (`!utf8.Valid`).
+    - Before calling `ReadResource`, skip metadata entries with `Kind != file`, `Size < 0`, `Size > MaxGrepFileBytes`, or `Size > remaining` (and stop fetching further file blobs once `remaining <= 0`).
+    - On `ReadResource`: ALWAYS close any returned `io.ReadCloser`; if `ErrNotFound` is returned due to concurrent deletion, skip cleanly; verify `readRev == listRev` (snapshot consistency against the `List` revision), `res.Kind == file`, `res.SHA256 == listed.SHA256`, `res.Size >= 0`, `res.Size <= MaxGrepFileBytes`, and `res.Size <= remaining` (deterministically skipping any mismatch or over-budget file BEFORE reading); cap actual stream consumption strictly to `io.LimitReader(rc, min(MaxGrepFileBytes, remaining))` so cumulative bytes read across all readers NEVER exceed `4 MiB`; charge all actually read bytes (including skipped binary/non-UTF-8 payloads) against `remaining` (stopping further blob fetches once `remaining <= 0`); discard and skip if `int64(len(data)) != res.Size`, if payload contains NUL (`0x00`), or if `!utf8.Valid(data)`.
 
 ## 3. CLI Command Lifecycle & Output Contract
 

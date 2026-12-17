@@ -1,5 +1,5 @@
 {
-  "board_seq": 229,
+  "board_seq": 235,
   "edges": [
     {
       "kind": "supports",
@@ -96,8 +96,8 @@
       "entity_id": "ent_tqpm6skl7atw4lubvjxjpcqhmy",
       "file": "specs/SPEC-005.md",
       "key": "SPEC-005",
-      "rev_id": "rev_ezu7abo7wpuo6c6gnlvwjp5hv4",
-      "rev_no": 5,
+      "rev_id": "rev_euzprueqxaxjfn6alvqe6hyxye",
+      "rev_no": 6,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-005: CLI, Agent-Facing API & Haligward Skill Contract",
@@ -147,7 +147,7 @@
       "rev_id": "rev_3izdkhseuotowrx7t54l3opqbe",
       "rev_no": 5,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-004: CLI, Agent-Facing API & Haligward Skill Executable Conformance Suite",
       "type": "conformance"
     }
