@@ -1,5 +1,5 @@
 {
-  "board_seq": 151,
+  "board_seq": 153,
   "edges": [
     {
       "kind": "supports",
@@ -108,10 +108,10 @@
       "entity_id": "ent_65hvyeiqnxh4q6xtnkt76mcori",
       "file": "specs/CONF-001.md",
       "key": "CONF-001",
-      "rev_id": "rev_u3hueb77pyplvhc7zugzgbakhu",
-      "rev_no": 2,
+      "rev_id": "rev_jizkfju63avw4mno3kedqi5wim",
+      "rev_no": 3,
       "state": "accepted",
-      "support_state": "unsupported",
+      "support_state": "supported",
       "title": "CONF-001: Domain & DAG Engine Executable Conformance Suite",
       "type": "conformance"
     },

@@ -1,7 +1,7 @@
 # Agentic Board — Unified Compiled Specification
 
 - **Project ID:** `proj_sengezwgd2gov3hi5bu5qx3d2e`
-- **Board Sequence (`board_seq`):** `151`
+- **Board Sequence (`board_seq`):** `153`
 - **Published Nodes:** `9` (`8` support edges)
 
 ## Table of Contents
@@ -530,7 +530,7 @@ os.Args[1:]
 
 ### CONF-001: Domain & DAG Engine Executable Conformance Suite
 
-- **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r2` (`rev_u3hueb77pyplvhc7zugzgbakhu`)
+- **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r3` (`rev_jizkfju63avw4mno3kedqi5wim`)
 - **Grounded On:** `SPEC-001`
 
 # CONF-001: Domain & DAG Engine Executable Conformance Suite
@@ -554,17 +554,18 @@ os.Args[1:]
 | `V1-Hierarchy-IDs` | `AB-DOM-001..005` | Create `epic -> story -> task/bug`, case-insensitive `Get("task-001")`, normalized sorted labels, UTC timestamps | `epic` with parent -> `ErrInvalidParent`; `story` under `task` -> `ErrInvalidParent`; `TASK-000` -> `ErrInvalidRequest`; control char `ESC`/NUL in title -> `ErrInvalidRequest`; >10000 elements -> `ErrPayloadTooLarge` |
 | `V2-DAG-Guards` | `AB-DOM-006..009` | Valid DAG `Link`, complete blocker -> dependent unblocks & transitions `in_progress`/`review`/`done`, `Unlink` removes edge (incl. repairing injected dangling/self edge) | Self-edge / 2-node / 3-node cycle -> `ErrDependencyCycle`; ancestor/descendant edge -> `ErrDependencyConflict`; blocked `Update`/`Claim` -> `ErrBlocked`; `Link` onto `done` element or `cancelled` blocker -> `ErrBlocked`/`ErrDependencyConflict`; `Delete` referenced node -> `ErrDependencyConflict` + `blocking_ids`; `Unlink` missing edge -> `ErrNotFound` |
 | `V3-Claim-CAS` | `AB-DOM-010..012` | Unblocked `Claim` transitions `open`/`blocked` -> `in_progress`, idempotent same-owner re-claim, `Release` clears assignee to `open`/`blocked`, matching `expected` rev advances `+1` | Empty assignee -> `ErrInvalidRequest`; `Claim` or `Release` on `done`/`cancelled` -> `ErrDependencyConflict`; second worker claim/release -> `ErrAlreadyClaimed` + `current_assignee`; stale `expected` rev -> `ErrRevisionConflict` + `expected`/`actual` details with 0 mutations |
-| `V4-Plan-Frontier-Diagnose` | `AB-DOM-013..016` | Deterministic Kahn phases, `Active: true` omits `done` AND `cancelled` and strips satisfied blockers, container with dep edges preserved, critical-path lexicographic tie-break, `Frontier` priority/critical/ID sort, `List` valid filters | Invalid `ListFilter.Type`/`Status` or `FrontierOptions.Type` -> `ErrInvalidRequest`; missing `ScopeID` -> `ErrNotFound`; injected cycle/dangling/cancelled/corrupt blob -> `Plan.Usable=false`, `Diagnose.Healthy=false` with exact problem reasons (`corrupt_blob`, `missing_blob`, `done_with_active_blocker`) |
-| `V5-Resources-Snapshots-Sentinels` | `AB-DOM-017..020` | File attach (SHA-256 + exact size), link attach (`https://`, `file:///abs`, clean relative), `Export`/`Import` round-trip, `errors.Is` + `errors.As` across all 18 closed sentinel codes | `../escape`, `" foo "`, `a//b`, `javascript:alert(1)`, `file://` -> `ErrInvalidResource`; nil file reader -> `ErrInvalidResource`; >16 MiB file -> `ErrPayloadTooLarge`; cross-project snapshot -> `ErrInvalidRequest`; total snapshot blobs >24 MiB -> `ErrPayloadTooLarge`; mismatched SHA-256 or extra blob -> `ErrInvalidResource` |
+| `V4-Plan-Frontier-Diagnose` | `AB-DOM-013..016` | Deterministic Kahn phases, `Active: true` omits `done` AND `cancelled` and strips satisfied blockers, container with dep edges preserved, critical-path lexicographic tie-break, `Frontier` priority/critical/ID sort, `List` valid filters | Invalid `ListFilter.Type`/`Status` or `FrontierOptions.Type` -> `ErrInvalidRequest`; missing `ScopeID` -> `ErrNotFound`; injected cycle/dangling/cancelled -> `Plan.Usable=false` (unschedulable cycle nodes omitted from phases); injected missing/corrupt blob -> `Diagnose.Healthy=false` with exact `missing_blob`/`corrupt_blob` reasons |
+| `V5-Resources-Snapshots-Sentinels` | `AB-DOM-017..020` | File attach (SHA-256 + exact size), description <=4096 B, link attach (`https://`, `file:///abs`, clean relative), `Export`/`Import` round-trip (retaining monotonic high-water counters), `errors.Is` + `errors.As` across all 18 closed sentinel codes | `../escape`, `" foo "`, `a//b`, `javascript:alert(1)`, `file://`, desc >4096 B -> `ErrInvalidResource`; nil file reader -> `ErrInvalidResource`; >16 MiB file -> `ErrPayloadTooLarge`; cross-project or omitted-collection snapshot (`counters`/`elements`/`blobs` nil) -> `ErrInvalidRequest`; total snapshot blobs >20 MiB on `Export` or `Import` -> `ErrPayloadTooLarge`; mismatched SHA-256 or extra blob -> `ErrInvalidResource` |
 
 ## 3. Bounded Fuzz & 100%-Kill Mutation Targets
 
 - **Fuzz Targets:** `FuzzValidateElementID`, `FuzzValidateResourceName`, `FuzzValidateLinkURI` (`internal/model`), `FuzzValidateSnapshot` (`internal/domain`).
-- **Mutation Targets (`mutgate` — 100% kill-rate):**
+- **Mutation Gate Execution Contract (`mutgate` — Non-Vacuous 100% Kill-Rate):** Fixed nonempty registry (`>= 20` uniquely named mutants spanning `SPEC-001`, `SPEC-003`, `SPEC-004`, `SPEC-005`). Runner MUST: (1) verify clean baseline passes `go test -count=1 ./...` first, (2) verify every mutant's source anchor matches exact count `== 1`, (3) copy module into an isolated `0700` temp workspace per mutant and verify mutant compiles cleanly (`go test -c` / compile check — compilation error is a gate FAILURE, never a kill), (4) run the mutant's targeted test expression and require test failure (kill) within bounded timeout, (5) fail the gate if ANY mutant is skipped, unmatched, uncompilable, timed out, or survives (`killed == total && total >= 20`).
+- **Mutation Targets (`CONF-001` subset):**
   1. `internal/model/validate.go`: `AllowedParent` epic/story/task guards; `ValidateResourceName` traversal/whitespace checks; `ValidateLinkURI` scheme-smuggling (`:` in first segment) & `..` checks; `ValidElementID` zero-ordinal check.
   2. `internal/domain/graph.go`: Tarjan SCC self-edge & multi-node cycle check; `blocked()` non-done guard; `checkAncestry()` ancestor/descendant guard; `Plan` `Active` terminal (`done`/`cancelled`) filter.
   3. `internal/domain/engine.go`: `Claim` terminal/blocked/owner guards; `Release` terminal/owner/status guards; `Delete` dependent/child reference guard; `List` invalid type/status guard.
-  4. `internal/domain/resources.go`: `validateSnapshot` project-match check, SHA-256 mismatch check, total blob bytes cap check.
+  4. `internal/domain/resources.go`: `validateSnapshot` project-match check, required-collection non-nil check, SHA-256 mismatch check, total blob bytes (`20 MiB`) cap check.
 
 ## 4. Approximation & Boundary Ledger
 
