@@ -1,5 +1,5 @@
 {
-  "board_seq": 88,
+  "board_seq": 90,
   "edges": [
     {
       "kind": "supports",
@@ -10,6 +10,11 @@
       "kind": "supports",
       "source": "AXIOM-001",
       "target": "SPEC-003"
+    },
+    {
+      "kind": "supports",
+      "source": "AXIOM-001",
+      "target": "SPEC-004"
     },
     {
       "kind": "supports",
@@ -55,6 +60,18 @@
       "type": "spec"
     },
     {
+      "depth": 1,
+      "entity_id": "ent_3ererxnbqsp2ces6kkzjqsqwim",
+      "file": "specs/SPEC-004.md",
+      "key": "SPEC-004",
+      "rev_id": "rev_vc3oj63c5rslkddcfaef5phata",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "SPEC-004: Remote Wire Protocol & Server",
+      "type": "spec"
+    },
+    {
       "depth": 2,
       "entity_id": "ent_65hvyeiqnxh4q6xtnkt76mcori",
       "file": "specs/CONF-001.md",
@@ -73,14 +90,14 @@
   "schema": "axiloom-spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 4
+      "accepted": 5
     },
     "by_type": {
       "axiom": 1,
       "conformance": 1,
-      "spec": 2
+      "spec": 3
     },
-    "support_edges": 3,
-    "total_nodes": 4
+    "support_edges": 4,
+    "total_nodes": 5
   }
 }

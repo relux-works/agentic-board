@@ -1,7 +1,7 @@
 <!-- axiloom-spec-sync: key=AXIOM-001 type=axiom state=accepted rev_no=3 rev_id=rev_bjt55vxmdrg3lgsfmiigufwlhy -->
 
 > **Key:** `AXIOM-001` · **Type:** `axiom` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_bjt55vxmdrg3lgsfmiigufwlhy`)
-> **Supports:** [SPEC-001](./SPEC-001.md), [SPEC-003](./SPEC-003.md)
+> **Supports:** [SPEC-001](./SPEC-001.md), [SPEC-003](./SPEC-003.md), [SPEC-004](./SPEC-004.md)
 
 # AXIOM-001: Lightweight Product-Level DAG & Dual-Mode DataProvider Principle
 
