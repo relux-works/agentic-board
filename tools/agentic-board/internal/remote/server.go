@@ -191,21 +191,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	r = r.WithContext(ctx)
 
-	// 3. Redirect-free raw path validation & centralized strict query parsing.
+	// 3. Redirect-free raw path validation; route and method checks run before query
+	// validation so unmatched routes return 404 and wrong methods return 405+Allow.
 	segs, err := ParseWirePath(r.URL.EscapedPath())
 	if err != nil {
 		writeError(w, r, err)
 		return
 	}
-	params, err := parseStrictQuery(r.URL.RawQuery)
-	if err != nil {
-		writeError(w, r, err)
-		return
-	}
-	s.dispatch(w, r, segs, params)
+	params, queryErr := parseStrictQuery(r.URL.RawQuery)
+	s.dispatch(w, r, segs, params, queryErr)
 }
 
-func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, segs []string, params url.Values) {
+func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, segs []string, params url.Values, queryErr error) {
 	if len(segs) < 2 || segs[0] != "v1" {
 		writeError(w, r, model.NewError(model.CodeNotFound, "route not found"))
 		return
@@ -220,7 +217,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, segs []string,
 			writeMethodNotAllowed(w, r, "GET")
 			return
 		}
-		if err := requireQueryKeys(params); err != nil {
+		if err := requireQueryKeys(params, queryErr); err != nil {
 			writeError(w, r, err)
 			return
 		}
@@ -239,7 +236,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, segs []string,
 			writeMethodNotAllowed(w, r, "GET")
 			return
 		}
-		if err := requireQueryKeys(params); err != nil {
+		if err := requireQueryKeys(params, queryErr); err != nil {
 			writeError(w, r, err)
 			return
 		}
@@ -251,18 +248,22 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, segs []string,
 		return
 	case "projects":
 		if len(segs) == 2 {
-			if err := requireQueryKeys(params); err != nil {
-				writeError(w, r, err)
-				return
-			}
 			switch r.Method {
 			case http.MethodGet:
+				if err := requireQueryKeys(params, queryErr); err != nil {
+					writeError(w, r, err)
+					return
+				}
 				if _, _, err := prepareBody(w, r, model.MaxJSONBytes); err != nil {
 					writeError(w, r, err)
 					return
 				}
 				s.handleListProjects(w, r)
 			case http.MethodPost:
+				if err := requireQueryKeys(params, queryErr); err != nil {
+					writeError(w, r, err)
+					return
+				}
 				s.handleCreateProject(w, r)
 			default:
 				writeMethodNotAllowed(w, r, "GET, POST")
@@ -278,7 +279,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, segs []string,
 			writeError(w, r, model.NewError(model.CodeNotFound, "route not found"))
 			return
 		}
-		s.dispatchProject(w, r, project, segs[3:], params)
+		s.dispatchProject(w, r, project, segs[3:], params, queryErr)
 		return
 	default:
 		writeError(w, r, model.NewError(model.CodeNotFound, "route not found"))
@@ -286,7 +287,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, segs []string,
 	}
 }
 
-func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project string, sub []string, params url.Values) {
+func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project string, sub []string, params url.Values, queryErr error) {
 	switch sub[0] {
 	case "info":
 		if len(sub) != 1 {
@@ -297,7 +298,7 @@ func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project
 			writeMethodNotAllowed(w, r, "GET")
 			return
 		}
-		if err := requireQueryKeys(params); err != nil {
+		if err := requireQueryKeys(params, queryErr); err != nil {
 			writeError(w, r, err)
 			return
 		}
@@ -317,7 +318,7 @@ func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project
 			return nil
 		})
 	case "elements":
-		s.dispatchElements(w, r, project, sub[1:], params)
+		s.dispatchElements(w, r, project, sub[1:], params, queryErr)
 	case "plan":
 		if len(sub) != 1 {
 			writeError(w, r, model.NewError(model.CodeNotFound, "route not found"))
@@ -327,7 +328,7 @@ func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project
 			writeMethodNotAllowed(w, r, "GET")
 			return
 		}
-		if err := requireQueryKeys(params, "scope", "active"); err != nil {
+		if err := requireQueryKeys(params, queryErr, "scope", "active"); err != nil {
 			writeError(w, r, err)
 			return
 		}
@@ -363,7 +364,7 @@ func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project
 			writeMethodNotAllowed(w, r, "GET")
 			return
 		}
-		if err := requireQueryKeys(params, "include_assigned", "type", "repo"); err != nil {
+		if err := requireQueryKeys(params, queryErr, "include_assigned", "type", "repo"); err != nil {
 			writeError(w, r, err)
 			return
 		}
@@ -403,7 +404,7 @@ func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project
 			writeMethodNotAllowed(w, r, "GET")
 			return
 		}
-		if err := requireQueryKeys(params); err != nil {
+		if err := requireQueryKeys(params, queryErr); err != nil {
 			writeError(w, r, err)
 			return
 		}
@@ -429,7 +430,7 @@ func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project
 			writeMethodNotAllowed(w, r, "GET")
 			return
 		}
-		if err := requireQueryKeys(params); err != nil {
+		if err := requireQueryKeys(params, queryErr); err != nil {
 			writeError(w, r, err)
 			return
 		}
@@ -455,7 +456,7 @@ func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project
 			writeMethodNotAllowed(w, r, "POST")
 			return
 		}
-		if err := requireQueryKeys(params); err != nil {
+		if err := requireQueryKeys(params, queryErr); err != nil {
 			writeError(w, r, err)
 			return
 		}
@@ -483,11 +484,11 @@ func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project
 	}
 }
 
-func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, project string, rest []string, params url.Values) {
+func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, project string, rest []string, params url.Values, queryErr error) {
 	if len(rest) == 0 {
 		switch r.Method {
 		case http.MethodGet:
-			if err := requireQueryKeys(params, "type", "status", "parent", "repo", "assignee", "label", "search", "blocked"); err != nil {
+			if err := requireQueryKeys(params, queryErr, "type", "status", "parent", "repo", "assignee", "label", "search", "blocked"); err != nil {
 				writeError(w, r, err)
 				return
 			}
@@ -529,7 +530,7 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 				return nil
 			})
 		case http.MethodPost:
-			if err := requireQueryKeys(params); err != nil {
+			if err := requireQueryKeys(params, queryErr); err != nil {
 				writeError(w, r, err)
 				return
 			}
@@ -558,10 +559,6 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 		return
 	}
 
-	if err := requireQueryKeys(params); err != nil {
-		writeError(w, r, err)
-		return
-	}
 	id := rest[0]
 	if !model.ValidElementID(id) {
 		writeError(w, r, invalid("invalid element ID"))
@@ -570,6 +567,10 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 	if len(rest) == 1 {
 		switch r.Method {
 		case http.MethodGet:
+			if err := requireQueryKeys(params, queryErr); err != nil {
+				writeError(w, r, err)
+				return
+			}
 			if _, _, err := prepareBody(w, r, model.MaxJSONBytes); err != nil {
 				writeError(w, r, err)
 				return
@@ -584,6 +585,10 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 				return nil
 			})
 		case http.MethodPatch:
+			if err := requireQueryKeys(params, queryErr); err != nil {
+				writeError(w, r, err)
+				return
+			}
 			expected, body, err := prepareBody(w, r, model.MaxJSONBytes)
 			if err != nil {
 				writeError(w, r, err)
@@ -604,6 +609,10 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 				return nil
 			})
 		case http.MethodDelete:
+			if err := requireQueryKeys(params, queryErr); err != nil {
+				writeError(w, r, err)
+				return
+			}
 			expected, _, err := prepareBody(w, r, model.MaxJSONBytes)
 			if err != nil {
 				writeError(w, r, err)
@@ -629,6 +638,10 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 		if len(rest) == 2 {
 			if r.Method != http.MethodPost {
 				writeMethodNotAllowed(w, r, "POST")
+				return
+			}
+			if err := requireQueryKeys(params, queryErr); err != nil {
+				writeError(w, r, err)
 				return
 			}
 			expected, body, err := prepareBody(w, r, model.MaxJSONBytes)
@@ -657,6 +670,10 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 				writeMethodNotAllowed(w, r, "DELETE")
 				return
 			}
+			if err := requireQueryKeys(params, queryErr); err != nil {
+				writeError(w, r, err)
+				return
+			}
 			expected, _, err := prepareBody(w, r, model.MaxJSONBytes)
 			if err != nil {
 				writeError(w, r, err)
@@ -682,6 +699,10 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 		}
 		if r.Method != http.MethodPost {
 			writeMethodNotAllowed(w, r, "POST")
+			return
+		}
+		if err := requireQueryKeys(params, queryErr); err != nil {
+			writeError(w, r, err)
 			return
 		}
 		expected, body, err := prepareBody(w, r, model.MaxJSONBytes)
@@ -712,6 +733,10 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 			writeMethodNotAllowed(w, r, "POST")
 			return
 		}
+		if err := requireQueryKeys(params, queryErr); err != nil {
+			writeError(w, r, err)
+			return
+		}
 		expected, body, err := prepareBody(w, r, model.MaxJSONBytes)
 		if err != nil {
 			writeError(w, r, err)
@@ -738,6 +763,10 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 		}
 		if r.Method != http.MethodPost {
 			writeMethodNotAllowed(w, r, "POST")
+			return
+		}
+		if err := requireQueryKeys(params, queryErr); err != nil {
+			writeError(w, r, err)
 			return
 		}
 		expected, body, err := prepareBody(w, r, model.MaxJSONBytes)
@@ -768,6 +797,10 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 			writeMethodNotAllowed(w, r, "POST")
 			return
 		}
+		if err := requireQueryKeys(params, queryErr); err != nil {
+			writeError(w, r, err)
+			return
+		}
 		expected, body, err := prepareBody(w, r, model.MaxJSONBytes)
 		if err != nil {
 			writeError(w, r, err)
@@ -793,6 +826,10 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 				writeMethodNotAllowed(w, r, "GET")
 				return
 			}
+			if err := requireQueryKeys(params, queryErr); err != nil {
+				writeError(w, r, err)
+				return
+			}
 			if _, _, err := prepareBody(w, r, model.MaxJSONBytes); err != nil {
 				writeError(w, r, err)
 				return
@@ -815,14 +852,26 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 		}
 		switch r.Method {
 		case http.MethodPut:
+			if err := requireQueryKeys(params, queryErr); err != nil {
+				writeError(w, r, err)
+				return
+			}
 			s.handlePutResource(w, r, project, id, name)
 		case http.MethodGet:
+			if err := requireQueryKeys(params, queryErr); err != nil {
+				writeError(w, r, err)
+				return
+			}
 			if _, _, err := prepareBody(w, r, model.MaxJSONBytes); err != nil {
 				writeError(w, r, err)
 				return
 			}
 			s.handleGetResource(w, r, project, id, name)
 		case http.MethodDelete:
+			if err := requireQueryKeys(params, queryErr); err != nil {
+				writeError(w, r, err)
+				return
+			}
 			expected, _, err := prepareBody(w, r, model.MaxJSONBytes)
 			if err != nil {
 				writeError(w, r, err)
@@ -1037,7 +1086,10 @@ func parseStrictQuery(raw string) (url.Values, error) {
 	return values, nil
 }
 
-func requireQueryKeys(params url.Values, allowed ...string) error {
+func requireQueryKeys(params url.Values, queryErr error, allowed ...string) error {
+	if queryErr != nil {
+		return queryErr
+	}
 	if len(params) == 0 {
 		return nil
 	}

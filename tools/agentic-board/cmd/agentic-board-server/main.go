@@ -92,10 +92,10 @@ func parseArgs(args []string, lookupEnv func(string) (string, bool), errOut io.W
 	}
 
 	var (
-		cfg             serverConfig
-		listenExplicit  bool
-		unixExplicit    bool
-		err             error
+		cfg            serverConfig
+		listenExplicit bool
+		unixExplicit   bool
+		err            error
 	)
 	cfg.dataDir, _, err = resolveStr("data-dir", "AGENTIC_BOARD_DATA_DIR", *dataDir)
 	if err != nil {
@@ -166,6 +166,9 @@ type storePool struct {
 	absData       string
 	dataRoot      *os.Root
 	mu            sync.Mutex
+	cond          *sync.Cond
+	closed        bool
+	activeOps     int
 	stores        map[string]*cachedStore
 	afterInitHook func(projectID string) // optional test seam for deterministic interleaving
 }
@@ -182,15 +185,40 @@ func newStorePool(absData string) (*storePool, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &storePool{
+	p := &storePool{
 		absData:  canonical,
 		dataRoot: root,
 		stores:   make(map[string]*cachedStore),
-	}, nil
+	}
+	p.cond = sync.NewCond(&p.mu)
+	return p, nil
+}
+
+func (p *storePool) beginOp() (*os.Root, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.dataRoot == nil {
+		return nil, model.NewError(model.CodeUnavailable, "server shutting down")
+	}
+	p.activeOps++
+	return p.dataRoot, nil
+}
+
+func (p *storePool) endOp() {
+	p.mu.Lock()
+	p.activeOps--
+	if p.activeOps == 0 {
+		p.cond.Broadcast()
+	}
+	p.mu.Unlock()
 }
 
 func (p *storePool) close() {
 	p.mu.Lock()
+	p.closed = true
+	for p.activeOps > 0 {
+		p.cond.Wait()
+	}
 	entries := make([]*cachedStore, 0, len(p.stores))
 	for _, e := range p.stores {
 		entries = append(entries, e)
@@ -208,7 +236,16 @@ func (p *storePool) close() {
 }
 
 func (p *storePool) checkProjectDirSafe(projectID string, create bool) error {
-	linfo, err := p.dataRoot.Lstat(projectID)
+	root, err := p.beginOp()
+	if err != nil {
+		return err
+	}
+	defer p.endOp()
+	return checkProjectDirSafeInRoot(root, projectID, create)
+}
+
+func checkProjectDirSafeInRoot(root *os.Root, projectID string, create bool) error {
+	linfo, err := root.Lstat(projectID)
 	if errors.Is(err, fs.ErrNotExist) {
 		if !create {
 			return model.NewError(model.CodeNotFound, "project not found")
@@ -228,10 +265,20 @@ func (p *storePool) openProject(ctx context.Context, projectID string, create bo
 	if !model.ValidProjectID(projectID) {
 		return nil, model.NewError(model.CodeInvalidRequest, "invalid project id")
 	}
+	root, err := p.beginOp()
+	if err != nil {
+		return nil, err
+	}
+	defer p.endOp()
+
 	var displaced *cachedStore
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, model.NewError(model.CodeUnavailable, "server shutting down")
+	}
 	if existing, ok := p.stores[projectID]; ok {
-		curInfo, statErr := p.dataRoot.Lstat(projectID)
+		curInfo, statErr := root.Lstat(projectID)
 		if statErr == nil && curInfo.IsDir() && os.SameFile(existing.dirInfo, curInfo) {
 			if create {
 				p.mu.Unlock()
@@ -251,25 +298,29 @@ func (p *storePool) openProject(ctx context.Context, projectID string, create bo
 		displaced.release()
 	}
 
-	if err := p.checkProjectDirSafe(projectID, create); err != nil {
+	if err := checkProjectDirSafeInRoot(root, projectID, create); err != nil {
 		return nil, err
 	}
-	var (
-		s   *localfs.Store
-		err error
-	)
+	var s *localfs.Store
 	if create {
-		s, err = localfs.InitInRoot(ctx, p.dataRoot, p.absData, projectID, projectID)
+		s, err = localfs.InitInRoot(ctx, root, p.absData, projectID, projectID)
 	} else {
-		s, err = localfs.OpenInRoot(ctx, p.dataRoot, p.absData, projectID, projectID, model.CodeStorageError)
+		s, err = localfs.OpenInRoot(ctx, root, p.absData, projectID, projectID, model.CodeStorageError)
 	}
 	if err != nil {
 		return nil, err
 	}
-	dirInfo, statErr := p.dataRoot.Lstat(projectID)
-	if statErr != nil || !dirInfo.IsDir() {
+	// Capture directory identity from the ACTUAL opened store root itself and verify
+	// it matches the current anchored entry before caching.
+	openedInfo, statErr := s.RootStat()
+	if statErr != nil || !openedInfo.IsDir() {
 		_ = s.Close()
-		return nil, model.NewError(model.CodeStorageError, "project directory changed during open")
+		return nil, model.NewError(model.CodeStorageError, "stat opened project root")
+	}
+	curInfo, curErr := root.Lstat(projectID)
+	if curErr != nil || !curInfo.IsDir() || !os.SameFile(openedInfo, curInfo) {
+		_ = s.Close()
+		return nil, model.NewError(model.CodeStorageError, "project directory displaced during open")
 	}
 	if create && p.afterInitHook != nil {
 		p.afterInitHook(projectID)
@@ -277,8 +328,19 @@ func (p *storePool) openProject(ctx context.Context, projectID string, create bo
 
 	var replaced *cachedStore
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = s.Close()
+		return nil, model.NewError(model.CodeUnavailable, "server shutting down")
+	}
+	curInfo, curErr = root.Lstat(projectID)
+	if curErr != nil || !curInfo.IsDir() || !os.SameFile(openedInfo, curInfo) {
+		p.mu.Unlock()
+		_ = s.Close()
+		return nil, model.NewError(model.CodeStorageError, "project directory displaced during open")
+	}
 	if existing, ok := p.stores[projectID]; ok {
-		if os.SameFile(existing.dirInfo, dirInfo) {
+		if os.SameFile(existing.dirInfo, openedInfo) {
 			existing.acquire()
 			p.mu.Unlock()
 			_ = s.Close()
@@ -288,7 +350,7 @@ func (p *storePool) openProject(ctx context.Context, projectID string, create bo
 		}
 		replaced = existing
 	}
-	entry := &cachedStore{store: s, dirInfo: dirInfo, refs: 2} // 1 for pool + 1 for caller lease
+	entry := &cachedStore{store: s, dirInfo: openedInfo, refs: 2} // 1 for pool + 1 for caller lease
 	p.stores[projectID] = entry
 	p.mu.Unlock()
 	if replaced != nil {
@@ -298,7 +360,12 @@ func (p *storePool) openProject(ctx context.Context, projectID string, create bo
 }
 
 func (p *storePool) listProjects() ([]string, error) {
-	dir, err := p.dataRoot.Open(".")
+	root, err := p.beginOp()
+	if err != nil {
+		return nil, err
+	}
+	defer p.endOp()
+	dir, err := root.Open(".")
 	if err != nil {
 		return nil, model.NewError(model.CodeStorageError, "cannot open data directory")
 	}
@@ -312,7 +379,7 @@ func (p *storePool) listProjects() ([]string, error) {
 		if e.Type()&fs.ModeSymlink != 0 || !e.IsDir() || !model.ValidProjectID(e.Name()) {
 			continue
 		}
-		sub, err := p.dataRoot.OpenRoot(e.Name())
+		sub, err := root.OpenRoot(e.Name())
 		if err != nil {
 			continue
 		}

@@ -192,6 +192,18 @@ func TestMutKill_Model_AllowedParentEpic(t *testing.T) {
 	}
 }
 
+func TestMutKill_Model_AllowedParentStory(t *testing.T) {
+	if AllowedParent(TypeStory, TypeTask) {
+		t.Fatalf("MUTATION_KILL:model-allowed-parent-story story must not allow task parent")
+	}
+}
+
+func TestMutKill_Model_AllowedParentTask(t *testing.T) {
+	if AllowedParent(TypeTask, TypeTask) {
+		t.Fatalf("MUTATION_KILL:model-allowed-parent-task task must not allow task parent")
+	}
+}
+
 func TestMutKill_Model_ValidElementIDZero(t *testing.T) {
 	if ValidElementID("TASK-000") {
 		t.Fatalf("MUTATION_KILL:model-valid-element-id-zero TASK-000 must be rejected")
@@ -210,9 +222,53 @@ func TestMutKill_Model_ResourceNameWhitespace(t *testing.T) {
 	}
 }
 
+func TestMutKill_Model_ResourceNameTraversal(t *testing.T) {
+	// path.Clean("..") == "..", so this isolates the explicit dot-segment check!
+	if err := ValidateResourceName(".."); !errors.Is(err, ErrInvalidResource) {
+		t.Fatalf("MUTATION_KILL:model-resource-name-traversal dot-dot traversal must be rejected, got %v", err)
+	}
+}
+
 func TestMutKill_Model_LinkURISchemeSmuggling(t *testing.T) {
 	if err := ValidateLinkURI("javascript:alert(1)"); !errors.Is(err, ErrInvalidResource) {
 		t.Fatalf("MUTATION_KILL:model-link-uri-scheme-smuggling colon in first segment must be rejected, got %v", err)
+	}
+}
+
+func TestMutKill_Model_LinkURIDotSegments(t *testing.T) {
+	if err := ValidateLinkURI("../secret.md"); !errors.Is(err, ErrInvalidResource) {
+		t.Fatalf("MUTATION_KILL:model-link-uri-dot-segments relative dot-dot link must be rejected, got %v", err)
+	}
+}
+
+func TestDecodeStrictJSONObjectScannerEdges(t *testing.T) {
+	type payload struct {
+		Type  string            `json:"type"`
+		Title string            `json:"title"`
+		Blobs map[string][]byte `json:"blobs,omitempty"`
+	}
+	// Escaped quotes and even/odd backslash runs in string values decode cleanly.
+	var okDst payload
+	if err := DecodeStrictJSONObject([]byte(`{"type":"task","title":"a\\\"b\\\\","blobs":{"TASK-001/a":"YWJj"}}`), &okDst, map[string]bool{"blobs": true}); err != nil {
+		t.Fatalf("valid escaped payload rejected: %v", err)
+	}
+	if okDst.Title != `a\"b\\` || string(okDst.Blobs["TASK-001/a"]) != "abc" {
+		t.Fatalf("unexpected decoded payload: %+v", okDst)
+	}
+	// Unicode-escaped duplicate keys, duplicate case-sensitive blob keys, trailing comma, trailing token, and >64 nesting MUST fail.
+	deep := strings.Repeat(`{"a":`, 65) + `1` + strings.Repeat(`}`, 65)
+	for _, raw := range []string{
+		`{"type":"task","\u0074ype":"bug"}`,
+		`{"type":"task","blobs":{"A":"YQ==","A":"Yg=="}}`,
+		`{"type":"task",}`,
+		`{"type":"task"} {}`,
+		`{"type":"task","title":"unterminated`,
+		deep,
+	} {
+		var dst payload
+		if err := DecodeStrictJSONObject([]byte(raw), &dst, map[string]bool{"blobs": true}); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("invalid strict JSON %q = %v, want ErrInvalidRequest", raw, err)
+		}
 	}
 }
 
@@ -225,6 +281,12 @@ func TestMutKill_Model_StrictJSONCaseFold(t *testing.T) {
 	}
 	if err := DecodeStrictJSONObject([]byte(`{"statu`+"\u017f"+`":"done"}`), &dst, nil); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("MUTATION_KILL:model-strict-json-casefold unicode-folded key must be rejected, got %v", err)
+	}
+}
+
+func TestMutKill_Model_ExitCodeAuth(t *testing.T) {
+	if code := ExitCode(NewError(CodeUnauthorized, "denied")); code != 3 {
+		t.Fatalf("MUTATION_KILL:model-exit-code-auth got %d, want 3", code)
 	}
 }
 

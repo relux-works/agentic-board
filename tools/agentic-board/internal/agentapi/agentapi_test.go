@@ -283,6 +283,37 @@ func TestSummaryRevisionChurnAndDryRunValidationRegressions(t *testing.T) {
 	if _, err := agentapi.New(maxRevProv).Mutate(ctx, `create(type=epic, title="MaxRev")`, agentapi.MutateOptions{DryRun: true}); !errors.Is(err, model.ErrStorageError) {
 		t.Fatalf("dry-run missed revision exhaustion: got %v, want ErrStorageError", err)
 	}
+
+	// 5. On a >20 MiB / degraded board where Export returns ErrPayloadTooLarge, dry-run create
+	// MUST fail closed with ErrUnavailable (zero fabricated counters!), while non-allocating
+	// dry-run statements (update/delete) continue to validate cleanly with 0 writes.
+	overProv := &oversizedExportProvider{DataProvider: store}
+	overEng := agentapi.New(overProv)
+	if _, err := overEng.Mutate(ctx, `create(type=task, title="NoFabricate")`, agentapi.MutateOptions{DryRun: true}); !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("dry-run create on >20MiB board = %v, want ErrUnavailable", err)
+	}
+	if _, err := overEng.Mutate(ctx, `update(TASK-001, priority=high); delete(TASK-002)`, agentapi.MutateOptions{DryRun: true}); err != nil {
+		t.Fatalf("dry-run non-allocating batch on >20MiB board failed: %v", err)
+	}
+
+	// 6. Cached dry-run engine MUST re-check current board revision on subsequent statements in a batch!
+	baseInfo, err := store.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseRev := baseInfo.Revision
+	driftCAS := &bumpRevOnSubsequentInfoProvider{DataProvider: store}
+	driftOut, driftErr := agentapi.New(driftCAS).Mutate(ctx, `update(TASK-001, priority=high); update(TASK-002, priority=high)`, agentapi.MutateOptions{
+		DryRun:   true,
+		Expected: &baseRev,
+	})
+	if !errors.Is(driftErr, model.ErrRevisionConflict) {
+		t.Fatalf("cached dry-run batch CAS drift = %v (out=%s), want ErrRevisionConflict", driftErr, driftOut)
+	}
+	driftNoCAS := &bumpRevOnSubsequentInfoProvider{DataProvider: store}
+	if _, err := agentapi.New(driftNoCAS).Mutate(ctx, `update(TASK-001, priority=high); update(TASK-002, priority=high)`, agentapi.MutateOptions{DryRun: true}); !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("cached dry-run batch drift without --if-match = %v, want ErrUnavailable", err)
+	}
 }
 
 type maxRevProvider struct {
@@ -292,6 +323,27 @@ type maxRevProvider struct {
 func (p *maxRevProvider) Info(ctx context.Context) (model.BoardInfo, error) {
 	info, err := p.DataProvider.Info(ctx)
 	info.Revision = ^model.Revision(0)
+	return info, err
+}
+
+type oversizedExportProvider struct {
+	model.DataProvider
+}
+
+func (p *oversizedExportProvider) Export(context.Context) (model.Snapshot, error) {
+	return model.Snapshot{}, model.NewError(model.CodePayloadTooLarge, "snapshot exceeds 32 MiB cap")
+}
+
+type bumpRevOnSubsequentInfoProvider struct {
+	model.DataProvider
+	calls atomic.Int64
+}
+
+func (p *bumpRevOnSubsequentInfoProvider) Info(ctx context.Context) (model.BoardInfo, error) {
+	info, err := p.DataProvider.Info(ctx)
+	if p.calls.Add(1) >= 2 {
+		info.Revision++
+	}
 	return info, err
 }
 
@@ -637,11 +689,20 @@ func FuzzAgentQueryDSL(f *testing.F) {
 	if err := json.Unmarshal(rawSchema, &sch); err != nil || len(sch.MutationMetadata) != 11 {
 		f.Fatalf("unexpected mutationMetadata: err=%v count=%d", err, len(sch.MutationMetadata))
 	}
+	errCodeOf := func(err error) string {
+		if err == nil {
+			return ""
+		}
+		if me, ok := model.AsError(err); ok {
+			return me.Code
+		}
+		return "non-model:" + err.Error()
+	}
 	f.Fuzz(func(t *testing.T, q, m, pat, glob string) {
 		astQ, errQ := eng.ValidateQuery(q)
 		_, errQ2 := eng.ValidateQuery(q)
-		if (errQ == nil) != (errQ2 == nil) {
-			t.Fatalf("ValidateQuery non-deterministic for %q", q)
+		if errCodeOf(errQ) != errCodeOf(errQ2) {
+			t.Fatalf("ValidateQuery non-deterministic for %q: %v vs %v", q, errQ, errQ2)
 		}
 		if errQ == nil {
 			for _, st := range astQ.Statements {
@@ -663,8 +724,8 @@ func FuzzAgentQueryDSL(f *testing.F) {
 		}
 		astM, errM := eng.ValidateMutation(m, agentapi.MutateOptions{})
 		_, errM2 := eng.ValidateMutation(m, agentapi.MutateOptions{})
-		if (errM == nil) != (errM2 == nil) {
-			t.Fatalf("ValidateMutation non-deterministic for %q", m)
+		if errCodeOf(errM) != errCodeOf(errM2) {
+			t.Fatalf("ValidateMutation non-deterministic for %q: %v vs %v", m, errM, errM2)
 		}
 		if errM == nil {
 			for _, st := range astM.Statements {
@@ -692,6 +753,10 @@ func FuzzAgentQueryDSL(f *testing.F) {
 			t.Fatalf("ValidateMutation returned non-ErrInvalidRequest: %v", errM)
 		}
 		re, errS := agentapi.ValidateSearchInput(pat, agentquery.SearchOptions{FileGlob: glob})
+		_, errS2 := agentapi.ValidateSearchInput(pat, agentquery.SearchOptions{FileGlob: glob})
+		if errCodeOf(errS) != errCodeOf(errS2) {
+			t.Fatalf("ValidateSearchInput non-deterministic for pat=%q glob=%q: %v vs %v", pat, glob, errS, errS2)
+		}
 		if errS == nil {
 			if pat == "" || len(pat) > agentapi.MaxGrepPatternBytes || re == nil {
 				t.Fatalf("ValidateSearchInput admitted invalid pattern %q", pat)

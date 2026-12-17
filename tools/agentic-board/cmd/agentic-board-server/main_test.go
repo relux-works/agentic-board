@@ -6,8 +6,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/relux-works/agentic-board/internal/localfs"
 	"github.com/relux-works/agentic-board/internal/model"
@@ -230,9 +232,14 @@ func TestStorePoolContainmentSymlinkAndManifestIdentity(t *testing.T) {
 			_ = rp.Close()
 			readerDone <- rerr
 		}()
-		// Wait until reader populates cache before creator reacquires pool.mu!
-		if rerr := <-readerDone; rerr != nil {
-			t.Errorf("concurrent reader failed: %v", rerr)
+		// Wait (bounded!) until reader populates cache before creator reacquires pool.mu!
+		select {
+		case rerr := <-readerDone:
+			if rerr != nil {
+				t.Errorf("concurrent reader failed: %v", rerr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("timed out waiting for concurrent reader")
 		}
 	}
 	cp, err := pool.openProject(ctx, "raceproj", true)
@@ -244,6 +251,68 @@ func TestStorePoolContainmentSymlinkAndManifestIdentity(t *testing.T) {
 		t.Fatalf("created raceproj Info failed: info=%+v err=%v", info, ierr)
 	}
 	_ = cp.Close()
+
+	// Shutdown race: pause creator via afterInitHook, start pool.close() concurrently,
+	// release creator -> creator MUST exit cleanly with ErrUnavailable and pool MUST close with 0 leaked entries!
+	pool2, err := newStorePool(filepath.Join(t.TempDir(), "boards2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inHook := make(chan struct{})
+	releaseHook := make(chan struct{})
+	pool2.afterInitHook = func(pid string) {
+		close(inHook)
+		<-releaseHook
+	}
+	createRes := make(chan error, 1)
+	go func() {
+		p, err := pool2.openProject(ctx, "shutrace", true)
+		if p != nil {
+			_ = p.Close()
+		}
+		createRes <- err
+	}()
+	select {
+	case <-inHook:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for afterInitHook")
+	}
+	closeDone := make(chan struct{})
+	go func() {
+		pool2.close()
+		close(closeDone)
+	}()
+	// Wait deterministically until pool2.close() marks closed=true and blocks on activeOps!
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		pool2.mu.Lock()
+		isClosed := pool2.closed
+		pool2.mu.Unlock()
+		if isClosed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for pool2.close() to set closed=true")
+		}
+		runtime.Gosched()
+	}
+	close(releaseHook)
+	select {
+	case err := <-createRes:
+		if !errors.Is(err, model.ErrUnavailable) {
+			t.Fatalf("late publication during shutdown = %v, want ErrUnavailable", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for creator during shutdown")
+	}
+	select {
+	case <-closeDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for pool2.close()")
+	}
+	if len(pool2.stores) != 0 {
+		t.Fatalf("closed pool retained %d entries", len(pool2.stores))
+	}
 }
 
 // --- Targeted Mutation Gate Tests ---

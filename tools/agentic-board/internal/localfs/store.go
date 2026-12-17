@@ -25,6 +25,12 @@ type Store struct {
 	backend *backend
 }
 
+// RootStat returns the os.FileInfo of this Store's actual opened directory handle
+// so callers caching anchored stores can verify directory identity with os.SameFile.
+func (s *Store) RootStat() (fs.FileInfo, error) {
+	return s.backend.root.Stat(".")
+}
+
 type backend struct {
 	diskBlobs
 	dir             string
@@ -223,8 +229,11 @@ func (b *backend) recoverOnOpen(ctx context.Context, s *model.BoardState) error 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	hasCandidates, err := b.hasOrphanCandidates(s)
+	hasCandidates, err := b.hasOrphanCandidates(ctx, s)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return model.WrapError(model.CodeStorageError, "inspect orphan candidates", err)
 	}
 	if !hasCandidates {
@@ -275,6 +284,9 @@ func (b *backend) recoverOnOpen(ctx context.Context, s *model.BoardState) error 
 	}
 	if err := b.retireOrphans(ctx, refs, entries); err != nil && ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return nil
 }

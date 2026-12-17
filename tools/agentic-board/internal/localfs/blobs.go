@@ -196,7 +196,7 @@ func (d diskBlobs) ReadBlob(ctx context.Context, sha string, expectedSize int64)
 	}
 	if n > model.MaxResourceBytes {
 		_ = f.Close()
-		return nil, model.NewError(model.CodePayloadTooLarge, "blob exceeds size limit")
+		return nil, model.NewError(model.CodeStorageError, "stored blob exceeds size limit: "+sha)
 	}
 	if expectedSize >= 0 && n != expectedSize {
 		_ = f.Close()
@@ -495,6 +495,9 @@ func (d diskBlobs) retireOrphans(ctx context.Context, refs map[string]int64, blo
 				}
 				continue
 			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if err := blobs.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				if firstErr == nil {
 					firstErr = err
@@ -514,6 +517,9 @@ func (d diskBlobs) retireOrphans(ctx context.Context, refs map[string]int64, blo
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	rootDir, err := d.root.Open(".")
 	if err != nil {
 		if firstErr == nil {
@@ -532,6 +538,9 @@ func (d diskBlobs) retireOrphans(ctx context.Context, refs map[string]int64, blo
 	slices.Sort(rootEntries)
 	rootRemoved := false
 	for _, name := range rootEntries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if !strings.HasPrefix(name, ".board-") {
 			continue
 		}
@@ -545,6 +554,9 @@ func (d diskBlobs) retireOrphans(ctx context.Context, refs map[string]int64, blo
 			}
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := d.root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			if firstErr == nil {
 				firstErr = err
@@ -552,6 +564,9 @@ func (d diskBlobs) retireOrphans(ctx context.Context, refs map[string]int64, blo
 			continue
 		}
 		rootRemoved = true
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if rootRemoved {
 		if err := d.emit("gc_dir_sync"); err != nil {
@@ -567,7 +582,10 @@ func (d diskBlobs) retireOrphans(ctx context.Context, refs map[string]int64, blo
 
 // hasOrphanCandidates reports whether any stray .board-* temp file or any
 // unreferenced blob entry exists in the store (independently of .tmp-* presence).
-func (d diskBlobs) hasOrphanCandidates(s *model.BoardState) (bool, error) {
+func (d diskBlobs) hasOrphanCandidates(ctx context.Context, s *model.BoardState) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	refs, err := collectReferencedDigests(s)
 	if err != nil {
 		return false, err
@@ -582,9 +600,15 @@ func (d diskBlobs) hasOrphanCandidates(s *model.BoardState) (bool, error) {
 		return false, err
 	}
 	for _, name := range rootEntries {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		if strings.HasPrefix(name, ".board-") {
 			return true, nil
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 	blobs, err := openSubdirSafe(d.root, blobsDirName, false, model.CodeStorageError)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -604,6 +628,9 @@ func (d diskBlobs) hasOrphanCandidates(s *model.BoardState) (bool, error) {
 		return false, err
 	}
 	for _, name := range bEntries {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		if _, keep := refs[name]; !keep {
 			return true, nil
 		}

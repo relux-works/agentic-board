@@ -161,19 +161,32 @@ func TestServerRedirectFree405AndHead(t *testing.T) {
 	}
 
 	// 405 with Allow header + JSON body; HEAD 405 has empty body.
+	// Route 404 and method 405 MUST take precedence over query-parameter errors!
+	for _, target := range []string{"/v1/projects", "/v1/projects?type=task", "/v1/projects?x=%ZZ"} {
+		rec := doRaw(t, srv, http.MethodPut, target, nil, nil)
+		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, POST" {
+			t.Fatalf("PUT %s = %d Allow=%q, want 405 GET, POST (body=%s)", target, rec.Code, rec.Header().Get("Allow"), rec.Body.String())
+		}
+	}
 	rec := doRaw(t, srv, http.MethodDelete, "/v1/projects", nil, nil)
 	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, POST" {
 		t.Fatalf("DELETE /v1/projects = %d Allow=%q, want 405 GET, POST", rec.Code, rec.Header().Get("Allow"))
+	}
+	rec = doRaw(t, srv, http.MethodPost, "/v1/projects/demo/info?bad=1", nil, nil)
+	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET" {
+		t.Fatalf("POST /v1/projects/demo/info?bad=1 = %d Allow=%q, want 405 GET", rec.Code, rec.Header().Get("Allow"))
 	}
 	headRec := doRaw(t, srv, http.MethodHead, "/v1/health", nil, nil)
 	if headRec.Code != http.StatusMethodNotAllowed || headRec.Header().Get("Allow") != "GET" || headRec.Body.Len() != 0 {
 		t.Fatalf("HEAD /v1/health = %d Allow=%q body=%d", headRec.Code, headRec.Header().Get("Allow"), headRec.Body.Len())
 	}
 
-	// Unknown route -> JSON 404.
-	nf := doRaw(t, srv, http.MethodGet, "/v1/unknown", nil, nil)
-	if nf.Code != http.StatusNotFound || !strings.HasPrefix(nf.Header().Get("Content-Type"), "application/json") {
-		t.Fatalf("GET /v1/unknown = %d ct=%q", nf.Code, nf.Header().Get("Content-Type"))
+	// Unknown route -> JSON 404 even with malformed query string.
+	for _, target := range []string{"/v1/unknown", "/v1/nonexistent?x=%ZZ"} {
+		nf := doRaw(t, srv, http.MethodGet, target, nil, nil)
+		if nf.Code != http.StatusNotFound || !strings.HasPrefix(nf.Header().Get("Content-Type"), "application/json") {
+			t.Fatalf("GET %s = %d ct=%q", target, nf.Code, nf.Header().Get("Content-Type"))
+		}
 	}
 }
 
@@ -348,7 +361,12 @@ func TestServerHTTPAndUnixLifecycleAndEscapedResourceRoundTrip(t *testing.T) {
 		}
 		stopped = true
 		cancelServe()
-		return <-serveDone
+		select {
+		case err := <-serveDone:
+			return err
+		case <-time.After(5 * time.Second):
+			return errors.New("timed out waiting for Serve shutdown")
+		}
 	}
 	defer func() {
 		if err := stopServe(); err != nil {
@@ -436,8 +454,13 @@ func TestDelayedBodyTimeoutActiveDrainTypedCyclesAndExactCapExport(t *testing.T)
 	go func() { done <- srv.Serve(serveCtx, lns) }()
 	defer func() {
 		cancel()
-		if err := <-done; err != nil {
-			t.Errorf("Serve: %v", err)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("Serve: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("timed out waiting for delayed-body Serve shutdown")
 		}
 	}()
 
@@ -631,50 +654,145 @@ func TestDelayedBodyTimeoutActiveDrainTypedCyclesAndExactCapExport(t *testing.T)
 	if !ok || len(cycles) == 0 {
 		t.Fatalf("remote cycle details not decoded as []model.Cycle: %#v", me.Details)
 	}
-	// Construct exact 32 MiB snapshot and verify HTTP Import -> HTTP Export (no trailing newline!) -> HTTP Import round-trip!
-	blob15 := bytes.Repeat([]byte("k"), 15<<20)
-	blobSum := sha256.Sum256(blob15)
-	blobHex := hex.EncodeToString(blobSum[:])
-	makeExactSnap := func(target int) model.Snapshot {
-		s := model.Snapshot{
-			Project: "cyc", SchemaVersion: model.SchemaVersion, Revision: 3,
-			Counters: map[string]uint64{"task": 1},
-			Elements: []model.Element{{
-				ID: "TASK-001", Type: "task", Title: "exact", Status: "open", Priority: "medium",
-				Resources: []model.Resource{{Name: "b.bin", Kind: "file", SHA256: blobHex, Size: int64(len(blob15))}},
-			}},
-			Blobs: map[string][]byte{"TASK-001/b.bin": blob15},
-		}
-		base, _ := json.Marshal(s)
-		pad := target - len(base)
-		s.Elements[0].Description = strings.Repeat("p", pad)
-		raw, _ := json.Marshal(s)
-		if delta := len(raw) - target; delta != 0 {
-			s.Elements[0].Description = strings.Repeat("p", pad-delta)
-		}
-		return s
+	// Construct exact 32 MiB snapshot with 2 independently padded blobs (mod3==1 -> "==" and mod3==2 -> "=")
+	// and verify raw wire Import -> Export (no trailing newline) -> re-Import + 32 MiB+1 refusal on BOTH HTTP and Unix sockets!
+	blob1 := bytes.Repeat([]byte("k"), (7<<20)+1)
+	blob2 := bytes.Repeat([]byte("m"), (8<<20)+2)
+	sum1 := sha256.Sum256(blob1)
+	sum2 := sha256.Sum256(blob2)
+	hex1 := hex.EncodeToString(sum1[:])
+	hex2 := hex.EncodeToString(sum2[:])
+	exactSnap := model.Snapshot{
+		Project: "cyc", SchemaVersion: model.SchemaVersion, Revision: 3,
+		Counters: map[string]uint64{"task": 1},
+		Elements: []model.Element{{
+			ID: "TASK-001", Type: "task", Title: "exact", Description: "x", Status: "open", Priority: "medium",
+			Resources: []model.Resource{
+				{Name: "b1.bin", Kind: "file", SHA256: hex1, Size: int64(len(blob1))},
+				{Name: "b2.bin", Kind: "file", SHA256: hex2, Size: int64(len(blob2))},
+			},
+		}},
+		Blobs: map[string][]byte{
+			"TASK-001/b1.bin": blob1,
+			"TASK-001/b2.bin": blob2,
+		},
 	}
-	exactSnap := makeExactSnap(model.MaxSnapshotBytes)
+	baseRaw, _ := json.Marshal(exactSnap)
+	exactSnap.Elements[0].Description = strings.Repeat("p", model.MaxSnapshotBytes-len(baseRaw)+1)
 	rawExact, _ := json.Marshal(exactSnap)
 	if len(rawExact) != model.MaxSnapshotBytes {
 		t.Fatalf("constructed exact snapshot len=%d, want %d", len(rawExact), model.MaxSnapshotBytes)
 	}
-	if _, err := cli.Import(ctx, exactSnap, nil); err != nil {
-		t.Fatalf("exact 32 MiB HTTP Import failed: %v", err)
+	rawOver := append(bytes.Clone(rawExact), ' ')
+
+	checkExactWireRoundTrip := func(t *testing.T, label string, hc *http.Client, baseURL string) {
+		t.Helper()
+		// 1. Exact 32 MiB Import
+		impResp, err := hc.Post(baseURL+"/v1/projects/cyc/import", "application/json", bytes.NewReader(rawExact))
+		if err != nil {
+			t.Fatalf("%s exact Import: %v", label, err)
+		}
+		impBody, _ := io.ReadAll(impResp.Body)
+		_ = impResp.Body.Close()
+		if impResp.StatusCode != http.StatusOK {
+			t.Fatalf("%s exact 32 MiB Import = %d body=%s, want 200", label, impResp.StatusCode, impBody)
+		}
+		// 2. Exact 32 MiB Export (verify exact byte cap + no trailing newline)
+		expResp, err := hc.Get(baseURL + "/v1/projects/cyc/export")
+		if err != nil {
+			t.Fatalf("%s exact Export: %v", label, err)
+		}
+		rawExp, err := io.ReadAll(expResp.Body)
+		_ = expResp.Body.Close()
+		if err != nil || expResp.StatusCode != http.StatusOK || len(rawExp) != model.MaxSnapshotBytes || rawExp[len(rawExp)-1] == '\n' {
+			t.Fatalf("%s exact 32 MiB /export status=%d len=%d err=%v", label, expResp.StatusCode, len(rawExp), err)
+		}
+		// 3. Re-Import the EXACT wire bytes emitted by /export
+		reResp, err := hc.Post(baseURL+"/v1/projects/cyc/import", "application/json", bytes.NewReader(rawExp))
+		if err != nil {
+			t.Fatalf("%s exact re-Import: %v", label, err)
+		}
+		reBody, _ := io.ReadAll(reResp.Body)
+		_ = reResp.Body.Close()
+		if reResp.StatusCode != http.StatusOK {
+			t.Fatalf("%s exact 32 MiB re-Import = %d body=%s, want 200", label, reResp.StatusCode, reBody)
+		}
+		// 4. 32 MiB + 1 Import -> 413 payload_too_large
+		overResp, err := hc.Post(baseURL+"/v1/projects/cyc/import", "application/json", bytes.NewReader(rawOver))
+		if err != nil {
+			t.Fatalf("%s 32 MiB+1 Import: %v", label, err)
+		}
+		overBody, _ := io.ReadAll(overResp.Body)
+		_ = overResp.Body.Close()
+		if overResp.StatusCode != http.StatusRequestEntityTooLarge || !strings.Contains(string(overBody), `"payload_too_large"`) {
+			t.Fatalf("%s 32 MiB+1 Import = %d body=%s, want 413 payload_too_large", label, overResp.StatusCode, overBody)
+		}
 	}
-	resp, err := http.Get(capTS.URL + "/v1/projects/cyc/export")
-	if err != nil {
-		t.Fatal(err)
-	}
-	rawExp, err := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if err != nil || len(rawExp) != model.MaxSnapshotBytes || rawExp[len(rawExp)-1] == '\n' {
-		t.Fatalf("exact 32 MiB HTTP /export len=%d last=%q err=%v", len(rawExp), rawExp[len(rawExp)-1], err)
-	}
-	overSnap := makeExactSnap(model.MaxSnapshotBytes + 1)
-	if _, err := cli.Import(ctx, overSnap, nil); !errors.Is(err, model.ErrPayloadTooLarge) {
-		t.Fatalf("32 MiB + 1 HTTP Import = %v, want ErrPayloadTooLarge", err)
-	}
+
+	// Run HTTP and Unix exact 32 MiB Import -> Export -> re-Import + 32 MiB+1 checks concurrently on isolated backends.
+	t.Run("exact_cap_matrix", func(t *testing.T) {
+		t.Run("http", func(t *testing.T) {
+			t.Parallel()
+			checkExactWireRoundTrip(t, "HTTP", capTS.Client(), capTS.URL)
+		})
+		t.Run("unix", func(t *testing.T) {
+			t.Parallel()
+			uRoot := t.TempDir()
+			uSockDir, err := os.MkdirTemp("/tmp", "ab-ucap-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(uSockDir)
+			uSock := filepath.Join(uSockDir, "cap.sock")
+			uSrv, err := remote.NewServer(remote.ServerOptions{
+				UnixSocket: uSock,
+				OpenProject: func(ctx context.Context, projectID string, create bool) (model.DataProvider, error) {
+					dir := filepath.Join(uRoot, projectID)
+					if create {
+						return localfs.InitWithContext(ctx, dir, projectID)
+					}
+					return localfs.OpenWithProject(ctx, dir, projectID)
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			uLns, err := uSrv.Listen()
+			if err != nil {
+				t.Fatal(err)
+			}
+			uCtx, uCancel := context.WithCancel(ctx)
+			uDone := make(chan error, 1)
+			go func() { uDone <- uSrv.Serve(uCtx, uLns) }()
+			defer func() {
+				uCancel()
+				select {
+				case err := <-uDone:
+					if err != nil {
+						t.Errorf("Unix cap Serve: %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Errorf("timed out waiting for Unix cap Serve shutdown")
+				}
+			}()
+			uCli, err := remote.NewClient(remote.ClientOptions{Endpoint: "unix://" + uSock, Project: "cyc"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer uCli.Close()
+			if err := uCli.CreateProject(ctx, "cyc"); err != nil {
+				t.Fatal(err)
+			}
+			unixHC := &http.Client{
+				Transport: &http.Transport{
+					DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+						return (&net.Dialer{}).DialContext(ctx, "unix", uSock)
+					},
+				},
+			}
+			checkExactWireRoundTrip(t, "Unix", unixHC, "http://unix")
+		})
+	})
 }
 
 func TestClientRejectsMalformedEndpoints(t *testing.T) {

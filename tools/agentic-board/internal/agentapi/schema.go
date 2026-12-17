@@ -1018,20 +1018,13 @@ func cloneBoardState(s model.BoardState) model.BoardState {
 }
 
 func buildDryRunBoardState(items []model.Element, rev model.Revision) model.BoardState {
-	counters := map[string]uint64{}
 	cloned := make([]model.Element, len(items))
 	for i, el := range items {
 		cloned[i] = cloneElementDeep(el)
-		if _, suffix, ok := strings.Cut(el.ID, "-"); ok {
-			if n, err := strconv.ParseUint(suffix, 10, 64); err == nil && n > counters[el.Type] {
-				counters[el.Type] = n
-			}
-		}
 	}
 	return model.BoardState{
 		SchemaVersion: model.SchemaVersion,
 		Revision:      rev,
-		Counters:      counters,
 		Elements:      cloned,
 	}
 }
@@ -1059,6 +1052,21 @@ func (e *Engine) dryRunEngine(ctx context.Context) (*domain.Engine, model.Revisi
 		return nil, 0, model.NewError(model.CodeUnavailable, "board provider is unavailable")
 	}
 	if e.curDryEngine != nil {
+		// Re-check current board revision on subsequent statements in a dry-run batch
+		// so CAS drift mid-batch is surfaced immediately.
+		info, err := e.provider.Info(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+		if e.curExpected != nil && info.Revision != *e.curExpected {
+			return nil, 0, model.NewError(model.CodeRevisionConflict, "board revision changed").WithDetails(map[string]any{
+				"expected": uint64(*e.curExpected),
+				"actual":   uint64(info.Revision),
+			})
+		}
+		if info.Revision != e.curDryBaseRev {
+			return nil, 0, model.NewError(model.CodeUnavailable, "board revision changed during dry-run; retry")
+		}
 		return e.curDryEngine, e.curDryBaseRev, nil
 	}
 	const maxAttempts = 3
@@ -1084,12 +1092,14 @@ func (e *Engine) dryRunEngine(ctx context.Context) (*domain.Engine, model.Revisi
 			be := &dryRunBackend{state: buildDryRunStateFromSnapshot(snap)}
 			e.curDryEngine = domain.NewEngine(be, nil)
 			e.curDryBaseRev = info.Revision
+			e.curDryCountersAuth = true
 			return e.curDryEngine, info.Revision, nil
 		}
 		if !errors.Is(expErr, model.ErrPayloadTooLarge) && !errors.Is(expErr, model.ErrStorageError) {
 			return nil, 0, expErr
 		}
-		// Degraded or >20 MiB blob board: fall back to List matching Info revision.
+		// Degraded or >20 MiB blob board: fall back to List matching Info revision
+		// strictly for non-allocating previews (create fails closed without fabricating counters).
 		items, listRev, listErr := e.provider.List(ctx, model.ListFilter{})
 		if listErr != nil {
 			return nil, 0, listErr
@@ -1100,6 +1110,7 @@ func (e *Engine) dryRunEngine(ctx context.Context) (*domain.Engine, model.Revisi
 		be := &dryRunBackend{state: buildDryRunBoardState(items, info.Revision)}
 		e.curDryEngine = domain.NewEngine(be, nil)
 		e.curDryBaseRev = info.Revision
+		e.curDryCountersAuth = false
 		return e.curDryEngine, info.Revision, nil
 	}
 	return nil, 0, model.NewError(model.CodeUnavailable, "board revision changed while preparing dry-run; retry")
@@ -1151,6 +1162,9 @@ func (e *Engine) mutCreate(mctx agentquery.MutationContext[model.Element]) (any,
 		dry, rev, err := e.dryRunEngine(e.curCtx)
 		if err != nil {
 			return nil, e.recordMut(0, err)
+		}
+		if !e.curDryCountersAuth {
+			return nil, e.recordMut(0, model.NewError(model.CodeUnavailable, "cannot preview create without authoritative counters on degraded or >20MiB board"))
 		}
 		if _, _, err := dry.Create(e.curCtx, in, nil); err != nil {
 			return nil, e.recordMut(0, err)

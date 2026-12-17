@@ -33,16 +33,23 @@ type mutant struct {
 var requiredInventory = []string{
 	// CONF-001: model & domain
 	"model-allowed-parent-epic",
+	"model-allowed-parent-story",
+	"model-allowed-parent-task",
 	"model-valid-element-id-zero",
 	"model-blob-digest-grammar",
 	"model-resource-name-whitespace",
+	"model-resource-name-traversal",
 	"model-link-uri-scheme-smuggling",
+	"model-link-uri-dot-segments",
 	"model-strict-json-casefold",
+	"model-exit-code-auth",
 	"model-exit-code-conflict",
 	"model-manifest-schema-version",
 	"model-manifest-required-collections",
 	"domain-cycle-rejected",
+	"domain-tarjan-self-edge",
 	"domain-ancestry-blocked-edge",
+	"domain-blocked-predicate",
 	"domain-blocked-guard",
 	"domain-claim-terminal",
 	"domain-claim-blocked",
@@ -51,6 +58,7 @@ var requiredInventory = []string{
 	"domain-release-status",
 	"domain-release-ownership",
 	"domain-list-invalid-filter",
+	"domain-list-invalid-status",
 	"domain-delete-referenced",
 	"domain-active-plan-cancelled",
 	"domain-reopen-done-blocker",
@@ -73,6 +81,7 @@ var requiredInventory = []string{
 	"localfs-expected-project-load",
 	"localfs-discover-remote",
 	"localfs-discover-malformed-config",
+	"localfs-discover-invalid-project",
 	// CONF-003: remote server, client, & server CLI
 	"remote-auth-gate",
 	"remote-auth-health-method",
@@ -103,13 +112,15 @@ var requiredInventory = []string{
 	"cli-empty-store",
 	"cli-empty-dir-refusal",
 	"cli-empty-note-refusal",
+	"cli-claim-empty-note",
+	"cli-release-empty-note",
 	"cli-ifmatch-strict",
 	"cli-update-bare",
 	"cli-plan-exclusive",
 }
 
 var registry = []mutant{
-	// --- internal/model (9) ---
+	// --- internal/model (14) ---
 	{
 		ID:      "model-allowed-parent-epic",
 		File:    "internal/model/validate.go",
@@ -117,6 +128,22 @@ var registry = []mutant{
 		Test:    "TestMutKill_Model_AllowedParentEpic",
 		Find:    "case TypeEpic:\n\t\treturn false",
 		Replace: "case TypeEpic:\n\t\treturn true",
+	},
+	{
+		ID:      "model-allowed-parent-story",
+		File:    "internal/model/validate.go",
+		Package: "./internal/model",
+		Test:    "TestMutKill_Model_AllowedParentStory",
+		Find:    "case TypeStory:\n\t\treturn parentType == TypeEpic",
+		Replace: "case TypeStory:\n\t\treturn true",
+	},
+	{
+		ID:      "model-allowed-parent-task",
+		File:    "internal/model/validate.go",
+		Package: "./internal/model",
+		Test:    "TestMutKill_Model_AllowedParentTask",
+		Find:    "case TypeTask, TypeBug:\n\t\treturn parentType == TypeStory || parentType == TypeEpic",
+		Replace: "case TypeTask, TypeBug:\n\t\treturn true",
 	},
 	{
 		ID:      "model-valid-element-id-zero",
@@ -143,6 +170,14 @@ var registry = []mutant{
 		Replace: "if false && strings.TrimSpace(name) != name {",
 	},
 	{
+		ID:      "model-resource-name-traversal",
+		File:    "internal/model/validate.go",
+		Package: "./internal/model",
+		Test:    "TestMutKill_Model_ResourceNameTraversal",
+		Find:    "if seg == \"\" || seg == \".\" || seg == \"..\" {\n\t\t\treturn NewError(CodeInvalidResource, \"resource name must not contain empty or dot path segments\")",
+		Replace: "if false && (seg == \"\" || seg == \".\" || seg == \"..\") {\n\t\t\treturn NewError(CodeInvalidResource, \"resource name must not contain empty or dot path segments\")",
+	},
+	{
 		ID:      "model-link-uri-scheme-smuggling",
 		File:    "internal/model/validate.go",
 		Package: "./internal/model",
@@ -151,12 +186,28 @@ var registry = []mutant{
 		Replace: `if false && strings.Contains(parts[0], ":") {`,
 	},
 	{
+		ID:      "model-link-uri-dot-segments",
+		File:    "internal/model/validate.go",
+		Package: "./internal/model",
+		Test:    "TestMutKill_Model_LinkURIDotSegments",
+		Find:    "if seg == \"\" || seg == \".\" || seg == \"..\" {\n\t\t\treturn NewError(CodeInvalidResource, \"relative link must not contain empty or dot path segments\")",
+		Replace: "if false && (seg == \"\" || seg == \".\" || seg == \"..\") {\n\t\t\treturn NewError(CodeInvalidResource, \"relative link must not contain empty or dot path segments\")",
+	},
+	{
 		ID:      "model-strict-json-casefold",
 		File:    "internal/model/jsonstrict.go",
 		Package: "./internal/model",
 		Test:    "TestMutKill_Model_StrictJSONCaseFold",
 		Find:    "if !isCanonicalStructKey(key) {",
 		Replace: "if false && !isCanonicalStructKey(key) {",
+	},
+	{
+		ID:      "model-exit-code-auth",
+		File:    "internal/model/errors.go",
+		Package: "./internal/model",
+		Test:    "TestMutKill_Model_ExitCodeAuth",
+		Find:    "case CodeUnauthorized, CodeForbidden:\n\t\treturn 3",
+		Replace: "case CodeUnauthorized, CodeForbidden:\n\t\treturn 1",
 	},
 	{
 		ID:      "model-exit-code-conflict",
@@ -183,7 +234,7 @@ var registry = []mutant{
 		Replace: "if false && (s.Counters == nil || s.Elements == nil) {",
 	},
 
-	// --- internal/domain (17) ---
+	// --- internal/domain (20) ---
 	{
 		ID:      "domain-cycle-rejected",
 		File:    "internal/domain/graph.go",
@@ -193,12 +244,28 @@ var registry = []mutant{
 		Replace: "if cycles := g.cycles(); false && len(cycles) > 0 {",
 	},
 	{
+		ID:      "domain-tarjan-self-edge",
+		File:    "internal/domain/graph.go",
+		Package: "./internal/domain",
+		Test:    "TestMutKill_Domain_TarjanSelfEdge",
+		Find:    "if len(members) > 1 || slices.Contains(g.blockers[id], id) {",
+		Replace: "if len(members) > 1 {",
+	},
+	{
 		ID:      "domain-ancestry-blocked-edge",
 		File:    "internal/domain/graph.go",
 		Package: "./internal/domain",
 		Test:    "TestMutKill_Domain_AncestryBlockedEdge",
 		Find:    "if g.ancestor(id, blocker) || g.ancestor(blocker, id) {",
 		Replace: "if false && (g.ancestor(id, blocker) || g.ancestor(blocker, id)) {",
+	},
+	{
+		ID:      "domain-blocked-predicate",
+		File:    "internal/domain/graph.go",
+		Package: "./internal/domain",
+		Test:    "TestMutKill_Domain_BlockedPredicate",
+		Find:    "if b := g.nodes[id]; b == nil || b.Status != model.StatusDone {",
+		Replace: "if b := g.nodes[id]; false && (b == nil || b.Status != model.StatusDone) {",
 	},
 	{
 		ID:      "domain-blocked-guard",
@@ -263,6 +330,14 @@ var registry = []mutant{
 		Test:    "TestMutKill_Domain_ListInvalidFilter",
 		Find:    "if f.Type != \"\" && !model.ValidType(f.Type) {",
 		Replace: "if false && f.Type != \"\" && !model.ValidType(f.Type) {",
+	},
+	{
+		ID:      "domain-list-invalid-status",
+		File:    "internal/domain/engine.go",
+		Package: "./internal/domain",
+		Test:    "TestMutKill_Domain_ListInvalidStatus",
+		Find:    "if f.Status != \"\" && !model.ValidStatus(f.Status) {",
+		Replace: "if false && f.Status != \"\" && !model.ValidStatus(f.Status) {",
 	},
 	{
 		ID:      "domain-delete-referenced",
@@ -434,6 +509,14 @@ var registry = []mutant{
 		Find:    "if err := model.DecodeStrictJSONObject(data, &c, nil); err != nil {",
 		Replace: "if err := model.DecodeStrictJSONObject(data, &c, nil); false && err != nil {",
 	},
+	{
+		ID:      "localfs-discover-invalid-project",
+		File:    "internal/localfs/discover.go",
+		Package: "./internal/localfs",
+		Test:    "TestMutKill_LocalFS_DiscoverInvalidProject",
+		Find:    "if c.Project != \"\" && !model.ValidProjectID(c.Project) {",
+		Replace: "if false && c.Project != \"\" && !model.ValidProjectID(c.Project) {",
+	},
 
 	// --- internal/remote (10) ---
 	{
@@ -547,8 +630,8 @@ var registry = []mutant{
 		File:    "cmd/agentic-board-server/main.go",
 		Package: "./cmd/agentic-board-server",
 		Test:    "TestMutKill_ServerCLI_ProjectIdentityMismatch",
-		Find:    "s, err = localfs.OpenInRoot(ctx, p.dataRoot, p.absData, projectID, projectID, model.CodeStorageError)",
-		Replace: "s, err = localfs.OpenInRoot(ctx, p.dataRoot, p.absData, projectID, \"\", model.CodeStorageError)",
+		Find:    "s, err = localfs.OpenInRoot(ctx, root, p.absData, projectID, projectID, model.CodeStorageError)",
+		Replace: "s, err = localfs.OpenInRoot(ctx, root, p.absData, projectID, \"\", model.CodeStorageError)",
 	},
 
 	// --- internal/agentapi (9) ---
@@ -665,6 +748,22 @@ var registry = []mutant{
 		Test:    "TestMutKill_CLI_EmptyNoteRefusal",
 		Find:    "case \"note\":\n\t\tif strings.TrimSpace(s.args[1]) == \"\" {",
 		Replace: "case \"note\":\n\t\tif false && strings.TrimSpace(s.args[1]) == \"\" {",
+	},
+	{
+		ID:      "cli-claim-empty-note",
+		File:    "internal/cli/commands.go",
+		Package: "./internal/cli",
+		Test:    "TestMutKill_CLI_ClaimEmptyNote",
+		Find:    "case \"claim\":\n\t\tif strings.TrimSpace(f.value(\"by\")) == \"\" {\n\t\t\treturn invalid(\"--by is required for claim\")\n\t\t}\n\t\tif note := f.valuePtr(\"note\"); note != nil && strings.TrimSpace(*note) == \"\" {",
+		Replace: "case \"claim\":\n\t\tif strings.TrimSpace(f.value(\"by\")) == \"\" {\n\t\t\treturn invalid(\"--by is required for claim\")\n\t\t}\n\t\tif note := f.valuePtr(\"note\"); false && note != nil && strings.TrimSpace(*note) == \"\" {",
+	},
+	{
+		ID:      "cli-release-empty-note",
+		File:    "internal/cli/commands.go",
+		Package: "./internal/cli",
+		Test:    "TestMutKill_CLI_ReleaseEmptyNote",
+		Find:    "case \"release\":\n\t\tif status := f.valuePtr(\"status\"); status != nil && *status != model.StatusOpen && *status != model.StatusBlocked {\n\t\t\treturn invalid(\"release status must be open or blocked\")\n\t\t}\n\t\tif note := f.valuePtr(\"note\"); note != nil && strings.TrimSpace(*note) == \"\" {",
+		Replace: "case \"release\":\n\t\tif status := f.valuePtr(\"status\"); status != nil && *status != model.StatusOpen && *status != model.StatusBlocked {\n\t\t\treturn invalid(\"release status must be open or blocked\")\n\t\t}\n\t\tif note := f.valuePtr(\"note\"); false && note != nil && strings.TrimSpace(*note) == \"\" {",
 	},
 	{
 		ID:      "cli-ifmatch-strict",

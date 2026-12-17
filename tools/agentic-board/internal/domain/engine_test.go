@@ -594,17 +594,22 @@ func TestSnapshotTotalBlobBudgetAndSerializedCap(t *testing.T) {
 	_, _, err = ValidateSnapshot(exact20Plus1)
 	code(t, err, model.ErrPayloadTooLarge)
 
-	// Exact serialized 32 MiB boundary: cap-1 ACCEPTED, cap ACCEPTED, cap+1 REFUSED!
+	// Exact serialized 32 MiB boundary with TWO independently base64-padded blobs (len%3==1 and len%3==2):
+	// cap-1 ACCEPTED, cap ACCEPTED, cap+1 REFUSED!
 	makeExactSerialized := func(target int) model.Snapshot {
-		blob15 := bytes.Repeat([]byte("k"), 15<<20) // 15 MiB -> 20 MiB base64
+		blob1 := bytes.Repeat([]byte("a"), (7<<20)+1) // %3 == 1 -> "==" padding
+		blob2 := bytes.Repeat([]byte("b"), (8<<20)+2) // %3 == 2 -> "=" padding
 		s := model.Snapshot{
 			Project: "fixture", SchemaVersion: model.SchemaVersion,
 			Counters: map[string]uint64{"task": 1},
 			Elements: []model.Element{{
 				ID: "TASK-001", Type: "task", Title: "cap", Status: "open", Priority: "medium",
-				Resources: []model.Resource{{Name: "b.bin", Kind: "file", SHA256: digest(blob15), Size: int64(len(blob15))}},
+				Resources: []model.Resource{
+					{Name: "b1.bin", Kind: "file", SHA256: digest(blob1), Size: int64(len(blob1))},
+					{Name: "b2.bin", Kind: "file", SHA256: digest(blob2), Size: int64(len(blob2))},
+				},
 			}},
-			Blobs: map[string][]byte{"TASK-001/b.bin": blob15},
+			Blobs: map[string][]byte{"TASK-001/b1.bin": blob1, "TASK-001/b2.bin": blob2},
 		}
 		baseRaw, mErr := json.Marshal(s)
 		clean(t, mErr)
@@ -752,12 +757,35 @@ func TestMutKill_Domain_CycleRejected(t *testing.T) {
 	}
 }
 
+func TestMutKill_Domain_TarjanSelfEdge(t *testing.T) {
+	e, m := fixture()
+	a := create(t, e, "task", "")
+	m.state.Elements[0].BlockedBy = []string{a.ID}
+	diag, err := e.Diagnose(t.Context())
+	clean(t, err)
+	if len(diag.Cycles) != 1 || !slices.Equal(diag.Cycles[0].Members, []string{a.ID}) {
+		t.Fatalf("MUTATION_KILL:domain-tarjan-self-edge Tarjan missed self-edge cycle: %+v", diag.Cycles)
+	}
+}
+
 func TestMutKill_Domain_AncestryBlockedEdge(t *testing.T) {
 	e, _ := fixture()
 	ep := create(t, e, "epic", "")
 	t1 := create(t, e, "task", ep.ID)
 	if _, _, err := e.Link(t.Context(), t1.ID, ep.ID, nil); !errors.Is(err, model.ErrDependencyConflict) {
 		t.Fatalf("MUTATION_KILL:domain-ancestry-blocked-edge expected ErrDependencyConflict, got %v", err)
+	}
+}
+
+func TestMutKill_Domain_BlockedPredicate(t *testing.T) {
+	e, _ := fixture()
+	a := create(t, e, "task", "")
+	b := create(t, e, "task", "", a.ID)
+	wantTrue := true
+	items, _, err := e.List(t.Context(), model.ListFilter{Blocked: &wantTrue})
+	clean(t, err)
+	if len(items) != 1 || items[0].ID != b.ID {
+		t.Fatalf("MUTATION_KILL:domain-blocked-predicate blocked() failed to detect unfinished blocker: %+v", items)
 	}
 }
 
@@ -831,6 +859,13 @@ func TestMutKill_Domain_ListInvalidFilter(t *testing.T) {
 	e, _ := fixture()
 	if _, _, err := e.List(t.Context(), model.ListFilter{Type: "bogus"}); !errors.Is(err, model.ErrInvalidRequest) {
 		t.Fatalf("MUTATION_KILL:domain-list-invalid-filter expected ErrInvalidRequest, got %v", err)
+	}
+}
+
+func TestMutKill_Domain_ListInvalidStatus(t *testing.T) {
+	e, _ := fixture()
+	if _, _, err := e.List(t.Context(), model.ListFilter{Status: "bogus"}); !errors.Is(err, model.ErrInvalidRequest) {
+		t.Fatalf("MUTATION_KILL:domain-list-invalid-status expected ErrInvalidRequest, got %v", err)
 	}
 }
 

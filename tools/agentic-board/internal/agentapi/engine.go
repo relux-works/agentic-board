@@ -42,17 +42,18 @@ type Engine struct {
 	mutationPositional map[string]int
 
 	// Per-call execution state (never shared across concurrent callers).
-	curCtx         context.Context
-	curItems       []model.Element
-	curRev         model.Revision
-	curItemsLoaded bool
-	curExpected    *model.Revision
-	curReadErr     error
-	curMutErr      error
-	curMutRev      model.Revision
-	curDryEngine   *domain.Engine
-	curDryBaseRev  model.Revision
-	defaultAuthor  string
+	curCtx             context.Context
+	curItems           []model.Element
+	curRev             model.Revision
+	curItemsLoaded     bool
+	curExpected        *model.Revision
+	curReadErr         error
+	curMutErr          error
+	curMutRev          model.Revision
+	curDryEngine       *domain.Engine
+	curDryBaseRev      model.Revision
+	curDryCountersAuth bool
+	defaultAuthor      string
 }
 
 func (e *Engine) wrapRead(fn agentquery.OperationHandler[model.Element]) agentquery.OperationHandler[model.Element] {
@@ -509,6 +510,7 @@ func (e *Engine) Mutate(ctx context.Context, input string, opts MutateOptions) (
 	e.curItemsLoaded = false
 	e.curDryEngine = nil
 	e.curDryBaseRev = 0
+	e.curDryCountersAuth = false
 	e.defaultAuthor = opts.DefaultAuthor
 
 	var currentExpected *model.Revision

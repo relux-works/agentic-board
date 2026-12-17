@@ -106,8 +106,13 @@ func startRemoteBackend(t *testing.T, project string, useUnix bool) model.DataPr
 	go func() { done <- srv.Serve(serveCtx, lns) }()
 	t.Cleanup(func() {
 		cancel()
-		if err := <-done; err != nil {
-			t.Errorf("Serve shutdown: %v", err)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("Serve shutdown: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("timed out waiting for conformance Serve shutdown")
 		}
 	})
 
@@ -186,15 +191,17 @@ func run22MethodTrace(t *testing.T, p model.DataProvider) traceResult {
 	}
 	tr.revisions = append(tr.revisions, rev)
 
-	// 3. Get (case-insensitive) & List
-	got, _, err := p.Get(ctx, strings.ToLower(t1.ID))
-	if err != nil || got.ID != t1.ID {
-		t.Fatalf("Get lowercase failed: got=%+v err=%v", got, err)
+	// 3. Get (case-insensitive) & List (capturing and comparing returned revisions!)
+	got, getRev, err := p.Get(ctx, strings.ToLower(t1.ID))
+	if err != nil || got.ID != t1.ID || getRev != rev {
+		t.Fatalf("Get lowercase failed: got=%+v getRev=%d wantRev=%d err=%v", got, getRev, rev, err)
 	}
-	listed, _, err := p.List(ctx, model.ListFilter{Repo: "backend"})
-	if err != nil || len(listed) != 3 {
-		t.Fatalf("List backend = %d err=%v", len(listed), err)
+	tr.revisions = append(tr.revisions, getRev)
+	listed, listRev0, err := p.List(ctx, model.ListFilter{Repo: "backend"})
+	if err != nil || len(listed) != 3 || listRev0 != rev {
+		t.Fatalf("List backend = %d rev=%d want 3/%d err=%v", len(listed), listRev0, rev, err)
 	}
+	tr.revisions = append(tr.revisions, listRev0)
 
 	// 4. Link + cycle refusal + CAS revision_conflict with uint64 details
 	_, rev, err = p.Link(ctx, t2.ID, t1.ID, &rev)
@@ -237,31 +244,36 @@ func run22MethodTrace(t *testing.T, p model.DataProvider) traceResult {
 	tr.updatedTitle = updT1.Title
 	tr.updatedPrio = updT1.Priority
 
-	// 5. Blocked claim refusal
-	_, _, err = p.Claim(ctx, t2.ID, model.ClaimInput{Assignee: "w1"}, nil)
-	if !errors.Is(err, model.ErrBlocked) {
-		t.Fatalf("blocked Claim = %v", err)
+	// 5. Blocked claim refusal (verify error revision == 0!)
+	_, blockedRev, err := p.Claim(ctx, t2.ID, model.ClaimInput{Assignee: "w1"}, nil)
+	if !errors.Is(err, model.ErrBlocked) || blockedRev != 0 {
+		t.Fatalf("blocked Claim = rev=%d err=%v", blockedRev, err)
 	}
 	me, _ = model.AsError(err)
 	tr.errCodes = append(tr.errCodes, me.Code)
 
-	// 6. Concurrent claim barrier: exactly 1 winner, rest ErrAlreadyClaimed!
+	// 6. Concurrent claim barrier: exactly 1 winner (rev+1), rest ErrAlreadyClaimed (rev==0)!
 	const workers = 4
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	var wins, fails int
+	var winRev model.Revision
 	var mu sync.Mutex
 	for i := range workers {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
 			<-start
-			_, _, cerr := p.Claim(ctx, t1.ID, model.ClaimInput{Assignee: "worker-" + string(rune('a'+idx))}, nil)
+			_, cRev, cerr := p.Claim(ctx, t1.ID, model.ClaimInput{Assignee: "worker-" + string(rune('a'+idx))}, nil)
 			mu.Lock()
 			defer mu.Unlock()
 			if cerr == nil {
 				wins++
+				winRev = cRev
 			} else if errors.Is(cerr, model.ErrAlreadyClaimed) {
+				if cRev != 0 {
+					t.Errorf("losing concurrent claim returned nonzero rev %d", cRev)
+				}
 				fails++
 			} else {
 				t.Errorf("unexpected concurrent claim error: %v", cerr)
@@ -271,9 +283,10 @@ func run22MethodTrace(t *testing.T, p model.DataProvider) traceResult {
 	close(start)
 	wg.Wait()
 	tr.claimWins, tr.claimFails = wins, fails
-	if wins != 1 || fails != workers-1 {
-		t.Fatalf("concurrent claim wins=%d fails=%d, want 1 / %d", wins, fails, workers-1)
+	if wins != 1 || fails != workers-1 || winRev != rev+1 {
+		t.Fatalf("concurrent claim wins=%d fails=%d winRev=%d want 1/%d/%d", wins, fails, winRev, workers-1, rev+1)
 	}
+	tr.revisions = append(tr.revisions, winRev)
 
 	// 7. Release, AddNote, ChecklistOp (recording every revision and resulting state!)
 	gotT1, rev, err := p.Get(ctx, t1.ID)
@@ -321,55 +334,68 @@ func run22MethodTrace(t *testing.T, p model.DataProvider) traceResult {
 	if err != nil || len(resList) != 3 || listRev != rev {
 		t.Fatalf("ListResources = %d rev=%d want 3/%d err=%v", len(resList), listRev, rev, err)
 	}
+	tr.revisions = append(tr.revisions, listRev)
 	rMeta, rc, rRev, err := p.ReadResource(ctx, t1.ID, resName)
 	if err != nil || rRev != rev || rMeta.Name != resName || rMeta.Description != "50%+50% desc" {
 		t.Fatalf("ReadResource file = %+v rev=%d err=%v", rMeta, rRev, err)
 	}
-	tr.resBytes, _ = io.ReadAll(rc)
-	_ = rc.Close()
+	tr.revisions = append(tr.revisions, rRev)
+	var readErr error
+	tr.resBytes, readErr = io.ReadAll(rc)
+	if closeErr := rc.Close(); readErr != nil || closeErr != nil {
+		t.Fatalf("ReadResource file read/close: read=%v close=%v", readErr, closeErr)
+	}
 
 	zMeta, zrc, zRev, err := p.ReadResource(ctx, t1.ID, "empty.bin")
 	if err != nil || zRev != rev || zMeta.Size != 0 {
 		t.Fatalf("ReadResource 0-byte = %+v rev=%d err=%v", zMeta, zRev, err)
 	}
-	tr.resZeroBytes, _ = io.ReadAll(zrc)
-	_ = zrc.Close()
-
-	lMeta, lrc, _, err := p.ReadResource(ctx, t1.ID, "spec-link")
-	if err != nil || lMeta.URI != "https://example.com/spec" {
-		t.Fatalf("ReadResource link = %+v err=%v", lMeta, err)
+	tr.revisions = append(tr.revisions, zRev)
+	tr.resZeroBytes, readErr = io.ReadAll(zrc)
+	if closeErr := zrc.Close(); readErr != nil || closeErr != nil {
+		t.Fatalf("ReadResource 0-byte read/close: read=%v close=%v", readErr, closeErr)
 	}
-	if lrc != nil {
-		_ = lrc.Close()
-	}
-	tr.resLinkURI = lMeta.URI
 
-	// 9. Plan (including malformed scope parity!), Frontier, Diagnose
-	if _, _, badScopeErr := p.Plan(ctx, model.PlanOptions{ScopeID: "TASK-000"}); !errors.Is(badScopeErr, model.ErrInvalidRequest) {
-		t.Fatalf("Plan malformed scope = %v, want ErrInvalidRequest", badScopeErr)
+	lMeta, lrc, lRev, err := p.ReadResource(ctx, t1.ID, "spec-link")
+	if err != nil || lRev != rev || lrc == nil || lMeta.URI != "https://example.com/spec" {
+		t.Fatalf("ReadResource link = %+v lrc=%v rev=%d err=%v", lMeta, lrc, lRev, err)
+	}
+	linkBytes, readErr := io.ReadAll(lrc)
+	if closeErr := lrc.Close(); readErr != nil || closeErr != nil || string(linkBytes) != lMeta.URI {
+		t.Fatalf("ReadResource link read/close: body=%q want=%q read=%v close=%v", string(linkBytes), lMeta.URI, readErr, closeErr)
+	}
+	tr.revisions = append(tr.revisions, lRev)
+	tr.resLinkURI = string(linkBytes)
+
+	// 9. Plan (including malformed scope parity + rev check!), Frontier, Diagnose
+	if _, badScopeRev, badScopeErr := p.Plan(ctx, model.PlanOptions{ScopeID: "TASK-000"}); !errors.Is(badScopeErr, model.ErrInvalidRequest) || badScopeRev != 0 {
+		t.Fatalf("Plan malformed scope = rev=%d err=%v, want rev=0 ErrInvalidRequest", badScopeRev, badScopeErr)
 	} else {
 		badME, _ := model.AsError(badScopeErr)
 		tr.errCodes = append(tr.errCodes, badME.Code)
 	}
-	plan, _, err := p.Plan(ctx, model.PlanOptions{Active: true})
-	if err != nil || !plan.Usable {
-		t.Fatalf("Plan = %+v err=%v", plan, err)
+	plan, planRev, err := p.Plan(ctx, model.PlanOptions{Active: true})
+	if err != nil || !plan.Usable || planRev != rev {
+		t.Fatalf("Plan = %+v rev=%d wantRev=%d err=%v", plan, planRev, rev, err)
 	}
+	tr.revisions = append(tr.revisions, planRev)
 	tr.planPhases = plan.TotalPhases
 	tr.critPath = plan.CriticalPath
 
-	fr, _, err := p.Frontier(ctx, model.FrontierOptions{})
-	if err != nil {
-		t.Fatalf("Frontier: %v", err)
+	fr, frRev, err := p.Frontier(ctx, model.FrontierOptions{})
+	if err != nil || frRev != rev {
+		t.Fatalf("Frontier: rev=%d wantRev=%d err=%v", frRev, rev, err)
 	}
+	tr.revisions = append(tr.revisions, frRev)
 	for _, item := range fr {
 		tr.frontierIDs = append(tr.frontierIDs, item.Element.ID)
 	}
 
 	diag, err := p.Diagnose(ctx)
-	if err != nil || !diag.Healthy {
-		t.Fatalf("Diagnose = %+v err=%v", diag, err)
+	if err != nil || !diag.Healthy || diag.Revision != rev {
+		t.Fatalf("Diagnose = %+v wantRev=%d err=%v", diag, rev, err)
 	}
+	tr.revisions = append(tr.revisions, diag.Revision)
 	tr.healthy = diag.Healthy
 
 	// 10. Unlink, RemoveResource, Delete, Export, Import round-trip (recording all revisions)
@@ -612,8 +638,50 @@ func runAgentFacingAPITrace(t *testing.T, p model.DataProvider) agentParitySnaps
 	out.summaryJSON = string(b)
 
 	b, err = eng.Query(ctx, `distinct(status); count(type=task); frontier(); plan(active=true); diagnose(); resources(TASK-001)`, agentquery.HumanReadable)
-	if err != nil || !strings.Contains(string(b), "spec.md") || !strings.Contains(string(b), `"healthy":true`) {
+	if err != nil {
 		t.Fatalf("batch read: err=%v out=%s", err, b)
+	}
+	var batchParts []json.RawMessage
+	if err := json.Unmarshal(b, &batchParts); err != nil || len(batchParts) != 6 {
+		t.Fatalf("batch read expected 6 JSON items, got len=%d err=%v out=%s", len(batchParts), err, b)
+	}
+	var distVals []string
+	var countObj struct {
+		Count    int            `json:"count"`
+		Revision model.Revision `json:"revision"`
+	}
+	var frItems []map[string]any
+	var planWrap struct {
+		Revision model.Revision `json:"revision"`
+		Plan     model.Plan     `json:"plan"`
+	}
+	var diagObj model.DiagnoseReport
+	var resWrap struct {
+		ElementID string           `json:"element_id"`
+		Revision  model.Revision   `json:"revision"`
+		Resources []model.Resource `json:"resources"`
+	}
+	if err := json.Unmarshal(batchParts[0], &distVals); err != nil || !reflect.DeepEqual(distVals, []string{"open"}) {
+		t.Fatalf("batch[0] distinct(status) = %s err=%v", batchParts[0], err)
+	}
+	if err := json.Unmarshal(batchParts[1], &countObj); err != nil || countObj.Count != 2 || countObj.Revision != rev {
+		t.Fatalf("batch[1] count(type=task) = %s err=%v", batchParts[1], err)
+	}
+	if err := json.Unmarshal(batchParts[2], &frItems); err != nil || len(frItems) != 0 {
+		t.Fatalf("batch[2] frontier() = %s err=%v", batchParts[2], err)
+	}
+	if err := json.Unmarshal(batchParts[3], &planWrap); err != nil || planWrap.Revision != rev ||
+		!planWrap.Plan.Usable || planWrap.Plan.TotalPhases != 2 ||
+		!reflect.DeepEqual(planWrap.Plan.CriticalPath, []string{"TASK-001", "TASK-002"}) {
+		t.Fatalf("batch[3] plan(active=true) = %s err=%v", batchParts[3], err)
+	}
+	if err := json.Unmarshal(batchParts[4], &diagObj); err != nil || !diagObj.Healthy || diagObj.Revision != rev {
+		t.Fatalf("batch[4] diagnose() = %s err=%v", batchParts[4], err)
+	}
+	if err := json.Unmarshal(batchParts[5], &resWrap); err != nil || resWrap.ElementID != "TASK-001" ||
+		resWrap.Revision != rev || len(resWrap.Resources) != 1 ||
+		resWrap.Resources[0].Name != "spec.md" || resWrap.Resources[0].Kind != model.ResourceKindFile || resWrap.Resources[0].Size <= 0 {
+		t.Fatalf("batch[5] resources(TASK-001) = %s err=%v", batchParts[5], err)
 	}
 	out.batchRead = string(b)
 
@@ -712,6 +780,19 @@ func runAgentFacingAPITrace(t *testing.T, p model.DataProvider) agentParitySnaps
 		interOutcomes[1].Details["expected"] != float64(interleaveRev+1) || interOutcomes[1].Details["actual"] != float64(interleaveRev+2) ||
 		len(interOutcomes[2].Errors) == 0 || interOutcomes[2].Errors[0].Code != "SKIPPED" {
 		t.Fatalf("unexpected interleaved CAS outcomes: %s", ib)
+	}
+	// Assert exact successful prefix element ID, title, and revision before normalizing timestamps.
+	prefixBytes, _ := json.Marshal(interOutcomes[0].Result)
+	var prefixRes struct {
+		Element struct {
+			ID    string `json:"id"`
+			Title string `json:"title"`
+		} `json:"element"`
+		Revision model.Revision `json:"revision"`
+	}
+	if err := json.Unmarshal(prefixBytes, &prefixRes); err != nil ||
+		prefixRes.Element.ID != "TASK-005" || prefixRes.Element.Title != "BeforeRace" || prefixRes.Revision != interleaveRev+1 {
+		t.Fatalf("unexpected interleaved CAS prefix outcome[0]: %s", prefixBytes)
 	}
 	var rawInterAny any
 	_ = json.Unmarshal(ib, &rawInterAny)

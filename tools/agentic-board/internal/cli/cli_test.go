@@ -296,32 +296,33 @@ func TestInvalidProjectPreDiscoveryAndShowRevisionChurn(t *testing.T) {
 		t.Fatalf("show under churn: code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 
-	// 3. Exact 32 MiB snapshot CLI import/export round-trip (file and stdin/stdout) + 32 MiB + 1 refusal!
+	// 3. Exact 32 MiB snapshot CLI import/export round-trip (file AND stdout '-') with multi-blob independent base64 padding,
+	//    plus 32 MiB + 1 refusal — single import + file/stdout export keeps race runtime well under 15s!
 	dir := t.TempDir()
 	if code, _, errStr := runCLI(t, dir, nil, "", "init", "--project", "capcli"); code != 0 {
 		t.Fatalf("init capcli: %s", errStr)
 	}
-	blob15 := bytes.Repeat([]byte("z"), 15<<20)
-	sum := sha256.Sum256(blob15)
-	hexSum := hex.EncodeToString(sum[:])
+	blob1 := bytes.Repeat([]byte("a"), (7<<20)+1) // base64 "==" padding
+	blob2 := bytes.Repeat([]byte("b"), (8<<20)+2) // base64 "=" padding
+	sum1 := sha256.Sum256(blob1)
+	sum2 := sha256.Sum256(blob2)
 	makeSnapJSON := func(target int) []byte {
 		s := model.Snapshot{
 			Project: "capcli", SchemaVersion: model.SchemaVersion, Revision: 1,
 			Counters: map[string]uint64{"task": 1},
 			Elements: []model.Element{{
-				ID: "TASK-001", Type: "task", Title: "exact", Status: "open", Priority: "medium",
-				Resources: []model.Resource{{Name: "b.bin", Kind: "file", SHA256: hexSum, Size: int64(len(blob15))}},
+				ID: "TASK-001", Type: "task", Title: "exact", Description: "x", Status: "open", Priority: "medium",
+				Resources: []model.Resource{
+					{Name: "b1.bin", Kind: "file", SHA256: hex.EncodeToString(sum1[:]), Size: int64(len(blob1))},
+					{Name: "b2.bin", Kind: "file", SHA256: hex.EncodeToString(sum2[:]), Size: int64(len(blob2))},
+				},
 			}},
-			Blobs: map[string][]byte{"TASK-001/b.bin": blob15},
+			Blobs: map[string][]byte{"TASK-001/b1.bin": blob1, "TASK-001/b2.bin": blob2},
 		}
 		base, _ := json.Marshal(s)
-		pad := target - len(base)
+		pad := target - len(base) + 1
 		s.Elements[0].Description = strings.Repeat("p", pad)
 		raw, _ := json.Marshal(s)
-		if delta := len(raw) - target; delta != 0 {
-			s.Elements[0].Description = strings.Repeat("p", pad-delta)
-		}
-		raw, _ = json.Marshal(s)
 		if len(raw) != target {
 			t.Fatalf("constructed snap len=%d, want %d", len(raw), target)
 		}
@@ -340,13 +341,14 @@ func TestInvalidProjectPreDiscoveryAndShowRevisionChurn(t *testing.T) {
 		t.Fatalf("exact 32 MiB CLI export file failed: code=%d err=%s", code, errStr)
 	}
 	reExpBytes, err := os.ReadFile(reExpPath)
-	if err != nil || len(reExpBytes) != model.MaxSnapshotBytes {
+	if err != nil || len(reExpBytes) != model.MaxSnapshotBytes || reExpBytes[len(reExpBytes)-1] == '\n' {
 		t.Fatalf("exact 32 MiB CLI exported file len=%d err=%v, want %d", len(reExpBytes), err, model.MaxSnapshotBytes)
 	}
-	if code, _, errStr := runCLI(t, dir, nil, "", "import", reExpPath); code != 0 {
-		t.Fatalf("exact 32 MiB CLI round-trip re-import failed: code=%d err=%s", code, errStr)
+	codeOut, stdoutExp, errStr := runCLI(t, dir, nil, "", "export", "-")
+	if codeOut != 0 || len(stdoutExp) != model.MaxSnapshotBytes || stdoutExp[len(stdoutExp)-1] == '\n' {
+		t.Fatalf("exact 32 MiB CLI export - len=%d code=%d err=%s, want %d", len(stdoutExp), codeOut, errStr, model.MaxSnapshotBytes)
 	}
-	overBytes := makeSnapJSON(model.MaxSnapshotBytes + 1)
+	overBytes := append(bytes.Clone(exactBytes), ' ')
 	overPath := filepath.Join(dir, "over.json")
 	if err := os.WriteFile(overPath, overBytes, 0600); err != nil {
 		t.Fatal(err)
@@ -358,6 +360,7 @@ func TestInvalidProjectPreDiscoveryAndShowRevisionChurn(t *testing.T) {
 
 func FuzzCLIParse(f *testing.F) {
 	f.Add("--if-match", "rev-1", "list", "--type", "task")
+	f.Add("--if-match=bad", "", "list", "", "")
 	f.Add("---bad", "", "update", "TASK-001", "--title=")
 	f.Add("--", "-not-a-flag", "show", "TASK-001", "")
 	f.Fuzz(func(t *testing.T, a, b, c, d, e string) {
@@ -385,9 +388,9 @@ func FuzzCLIParse(f *testing.F) {
 			return code, disc, openL, openR, out.Len() + errOut.Len()
 		}
 		code, disc, openL, openR, diagLen := runOnce()
-		code2, _, _, _, _ := runOnce()
-		if code != code2 {
-			t.Fatalf("non-deterministic CLI exit %d vs %d for %q", code, code2, args)
+		code2, disc2, openL2, openR2, _ := runOnce()
+		if code != code2 || disc != disc2 || openL != openL2 || openR != openR2 {
+			t.Fatalf("non-deterministic CLI run (%d,%d,%d,%d) vs (%d,%d,%d,%d) for %q", code, disc, openL, openR, code2, disc2, openL2, openR2, args)
 		}
 		if code < 0 || code > 4 {
 			t.Fatalf("invalid CLI exit code %d for args %q", code, args)
@@ -395,8 +398,7 @@ func FuzzCLIParse(f *testing.F) {
 		if code != 0 && diagLen == 0 {
 			t.Fatalf("non-zero exit %d produced empty diagnostics for args %q", code, args)
 		}
-		// Recognizable pre-open malformed global flags MUST fail exit 2 with 0 discovery/open calls
-		// unless -h/--help is requested before them.
+		// Pre-open malformed global flags MUST fail exit 2 with 0 discovery/open calls unless -h/--help appears before --.
 		hasHelp := false
 		for _, tok := range args {
 			if tok == "-h" || tok == "--help" {
@@ -407,9 +409,18 @@ func FuzzCLIParse(f *testing.F) {
 				break
 			}
 		}
-		if !hasHelp && (a == "--store=" || a == "--project=" || strings.HasPrefix(a, "---")) {
-			if code != 2 || disc != 0 || openL != 0 || openR != 0 {
-				t.Fatalf("pre-open malformed flag %q: code=%d disc=%d openL=%d openR=%d", a, code, disc, openL, openR)
+		if !hasHelp {
+			for i, tok := range args {
+				if tok == "--" {
+					break
+				}
+				if tok == "--store=" || tok == "--project=" || strings.HasPrefix(tok, "---") ||
+					tok == "--if-match=" || tok == `--if-match="1"` ||
+					(tok == "--if-match" && i+1 < len(args) && (args[i+1] == "" || args[i+1] == "bad")) {
+					if code != 2 || disc != 0 || openL != 0 || openR != 0 {
+						t.Fatalf("pre-open malformed flag %q in %q: code=%d disc=%d openL=%d openR=%d", tok, args, code, disc, openL, openR)
+					}
+				}
 			}
 		}
 	})
@@ -442,8 +453,11 @@ func TestMutKill_CLI_TripleDashRefusal(t *testing.T) {
 func TestMutKill_CLI_DoubleDashLiteral(t *testing.T) {
 	dir := seedCLIBoard(t)
 	code, _, errOut := runCLI(t, dir, nil, "", "add", "task", "--", "--literal-title")
+	if code == 2 && strings.Contains(errOut, "unknown flag") {
+		t.Fatalf("MUTATION_KILL:cli-double-dash-literal treated post--- argument as flag: %s", errOut)
+	}
 	if code != 0 {
-		t.Fatalf("MUTATION_KILL:cli-double-dash-literal failed to accept -- terminated flag-like title: code=%d err=%s", code, errOut)
+		t.Fatalf("unexpected non-flag failure in add -- --literal-title: code=%d err=%s", code, errOut)
 	}
 }
 
@@ -476,6 +490,38 @@ func TestMutKill_CLI_EmptyNoteRefusal(t *testing.T) {
 	})
 	if code != 2 || openCalls != 0 {
 		t.Fatalf("MUTATION_KILL:cli-empty-note-refusal expected pre-open exit 2 with 0 open calls, got code=%d openCalls=%d", code, openCalls)
+	}
+}
+
+func TestMutKill_CLI_ClaimEmptyNote(t *testing.T) {
+	dir := seedCLIBoard(t)
+	var openCalls int
+	var out, errOut bytes.Buffer
+	code := cli.Run(context.Background(), []string{"--store", filepath.Join(dir, ".agentic-board"), "claim", "TASK-001", "--by", "w1", "--note", "   "}, cli.Options{
+		CWD: dir, Env: func(string) string { return "" }, Out: &out, Err: &errOut,
+		OpenLocal: func(string) (model.DataProvider, error) {
+			openCalls++
+			return nil, model.NewError(model.CodeUnavailable, "should not open")
+		},
+	})
+	if code != 2 || openCalls != 0 {
+		t.Fatalf("MUTATION_KILL:cli-claim-empty-note expected pre-open exit 2 with 0 open calls, got code=%d openCalls=%d", code, openCalls)
+	}
+}
+
+func TestMutKill_CLI_ReleaseEmptyNote(t *testing.T) {
+	dir := seedCLIBoard(t)
+	var openCalls int
+	var out, errOut bytes.Buffer
+	code := cli.Run(context.Background(), []string{"--store", filepath.Join(dir, ".agentic-board"), "release", "TASK-001", "--note", "   "}, cli.Options{
+		CWD: dir, Env: func(string) string { return "" }, Out: &out, Err: &errOut,
+		OpenLocal: func(string) (model.DataProvider, error) {
+			openCalls++
+			return nil, model.NewError(model.CodeUnavailable, "should not open")
+		},
+	})
+	if code != 2 || openCalls != 0 {
+		t.Fatalf("MUTATION_KILL:cli-release-empty-note expected pre-open exit 2 with 0 open calls, got code=%d openCalls=%d", code, openCalls)
 	}
 }
 

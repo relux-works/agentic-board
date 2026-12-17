@@ -477,7 +477,14 @@ func TestLockWaitHonorsContextAndDefaultTimeout(t *testing.T) {
 	in, err := cmd.StdinPipe()
 	must(t, err)
 	must(t, cmd.Start())
-	defer func() { must(t, in.Close()); must(t, cmd.Wait()) }()
+	// Release cleanly in defer only if not already closed/waited below.
+	lockReleased := false
+	defer func() {
+		if !lockReleased {
+			_ = in.Close()
+			_ = cmd.Wait()
+		}
+	}()
 	ready, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	err = retry(ready, func() (bool, error) {
@@ -509,6 +516,29 @@ func TestLockWaitHonorsContextAndDefaultTimeout(t *testing.T) {
 	wantErr(t, err, model.ErrUnavailable)
 	_, _, err = s.Create(context.Background(), model.CreateInput{Type: "task", Title: "default-timeout-write"}, nil)
 	wantErr(t, err, model.ErrUnavailable)
+	// Verify BOTH OpenWithContext and waiter progression after subprocess releases OS lock!
+	openCtx, openCancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer openCancel()
+	if _, err := OpenWithContext(openCtx, dir); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("OpenWithContext under OS lock = %v, want context.DeadlineExceeded", err)
+	}
+	// Release OS lock while a waiter is blocked and verify the waiter progresses cleanly!
+	waitDone := make(chan error, 1)
+	go func() {
+		waitCtx, wCancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer wCancel()
+		_, err := s.Info(waitCtx)
+		waitDone <- err
+	}()
+	lockReleased = true
+	must(t, in.Close())
+	must(t, cmd.Wait())
+	select {
+	case err := <-waitDone:
+		must(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiter did not progress after subprocess released OS lock")
+	}
 }
 
 func TestSymlinksFIFOsAndManifestTampering(t *testing.T) {
@@ -853,7 +883,42 @@ func TestGate2StorageHardeningRegressions(t *testing.T) {
 		}
 	})
 
-	// 7. Context cancellation during blob publication aborts before rename, AND cancellation during recovery aborts before GC!
+	// Oversized stored blob (>16 MiB corruption) MUST classify as ErrStorageError (not ErrPayloadTooLarge)!
+	t.Run("oversized-stored-blob-is-storage-error", func(t *testing.T) {
+		dir := t.TempDir()
+		s := initStore(t, dir)
+		el := task(t, s)
+		res, _, err := s.AttachResource(ctx, el.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("small"), nil)
+		must(t, err)
+		must(t, os.Truncate(filepath.Join(dir, "blobs", res.SHA256), model.MaxResourceBytes+16))
+		if _, _, _, err := s.ReadResource(ctx, el.ID, "f"); !errors.Is(err, model.ErrStorageError) {
+			t.Fatalf("oversized stored blob ReadResource = %v, want ErrStorageError", err)
+		}
+		if _, err := s.Export(ctx); !errors.Is(err, model.ErrStorageError) {
+			t.Fatalf("oversized stored blob Export = %v, want ErrStorageError", err)
+		}
+	})
+
+	// Recovery cancellation inside root .board-* gc_unlink callback MUST abort remaining unlinks and return context.Canceled!
+	t.Run("cancel-during-root-gc-unlink", func(t *testing.T) {
+		dir := t.TempDir()
+		_ = initStore(t, dir)
+		must(t, os.WriteFile(filepath.Join(dir, ".board-orphan1"), []byte("x"), 0600))
+		must(t, os.WriteFile(filepath.Join(dir, ".board-orphan2"), []byte("y"), 0600))
+		rctx, rcancel := context.WithCancel(ctx)
+		_, err := openStore(rctx, dir, "", false, true, func(ev string) error {
+			if ev == "gc_unlink" {
+				rcancel()
+			}
+			return nil
+		}, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled root gc_unlink Open = %v, want context.Canceled", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, ".board-orphan2")); statErr != nil {
+			t.Fatalf("second .board-* orphan deleted after cancellation: %v", statErr)
+		}
+	})
 	t.Run("cancel-during-blob-publish-and-recovery", func(t *testing.T) {
 		dir := t.TempDir()
 		s := initStore(t, dir)
@@ -1099,6 +1164,12 @@ func TestMutKill_LocalFS_DiscoverRemotePreserved(t *testing.T) {
 func TestMutKill_LocalFS_DiscoverMalformedConfig(t *testing.T) {
 	if _, err := ParseConfig("/tmp/work", []byte(`{"store":"./b","unknown_field":1}`)); !errors.Is(err, model.ErrInvalidRequest) {
 		t.Fatalf("MUTATION_KILL:localfs-discover-malformed-config accepted unknown config field: %v", err)
+	}
+}
+
+func TestMutKill_LocalFS_DiscoverInvalidProject(t *testing.T) {
+	if _, err := ParseConfig("/tmp/work", []byte(`{"store":"./b","project":"INVALID!"}`)); !errors.Is(err, model.ErrInvalidRequest) {
+		t.Fatalf("MUTATION_KILL:localfs-discover-invalid-project accepted invalid project ID: %v", err)
 	}
 }
 
