@@ -1,6 +1,6 @@
 <!-- axiloom-spec-sync: key=CONF-004 type=conformance state=accepted rev_no=6 rev_id=rev_u3cd5kscxv5iqre77panqpenhq -->
 
-> **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r6` (`rev_u3cd5kscxv5iqre77panqpenhq`)
+> **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r6` (`rev_u3cd5kscxv5iqre77panqpenhq`)
 > **Grounded On:** [SPEC-005](./SPEC-005.md)
 
 # CONF-004: CLI, Agent-Facing API & Haligward Skill Executable Conformance Suite

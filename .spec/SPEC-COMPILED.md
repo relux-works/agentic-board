@@ -1,7 +1,7 @@
 # Agentic Board — Unified Compiled Specification
 
 - **Project ID:** `proj_sengezwgd2gov3hi5bu5qx3d2e`
-- **Board Sequence (`board_seq`):** `237`
+- **Board Sequence (`board_seq`):** `248`
 - **Published Nodes:** `9` (`8` support edges)
 
 ## Table of Contents
@@ -406,7 +406,7 @@ Incoming HTTP Request
 
 ### SPEC-005: CLI, Agent-Facing API & Haligward Skill Contract
 
-- **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r6` (`rev_euzprueqxaxjfn6alvqe6hyxye`)
+- **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r8` (`rev_xvjkeicuxvuit4sydjiwwb7z6q`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `CONF-004`
 
@@ -433,12 +433,12 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", and "MAY" in th
   - Store: `--store` flag > `AGENTIC_BOARD_STORE` env > `localfs.Discover(cwd)` (searching `.agentic-board.json`, `.agentic-board/`, and linked Git worktree common repo).
   - Project: `--project` flag > `AGENTIC_BOARD_PROJECT` env > discovered `Project` (or `projectFromDir(cwd)` on `init` when omitted). When an explicit project is selected (via `--project`, `AGENTIC_BOARD_PROJECT`, or `.agentic-board.json`) against a local store, the CLI MUST verify `info.Project == selectedProject` before executing mutations and fail closed with exit `2` (`invalid_request`) on mismatch.
   - Token: `--token` flag > `AGENTIC_BOARD_TOKEN` env.
-  - Note author (for `note`, `status --note`, and `m` `note`/`status`): `--author` flag > `AGENTIC_BOARD_AUTHOR` env > `USER` env.
+  - Note author (for `note`, `status --note`, and `m` `note`/`status`/`claim`/`release`): explicit inline `author="..."` > `--author` flag > `AGENTIC_BOARD_AUTHOR` env > `by` (on `claim`/`release`) > `USER` env (preventing OS `$USER` leaks across batches).
 - **`AB-CLI-003` [decided] — Pre-Open Flag Parsing & Presence Semantics:**
   - All command-specific flag presence, choice, and mutual-exclusivity checks MUST execute BEFORE board discovery or opening any provider so malformed invocations ALWAYS exit `2` with zero provider calls.
   - Long flags MUST start with exact `"--"` (never `"---"` or more dashes); short flags are strictly `-h` (global help), `-o` (`resource get`), `-i` (`grep --ignore-case`), and `-C` (`grep --context`). `--` terminates flag parsing so subsequent tokens are literal positional arguments. Unknown flags or missing flag values MUST fail with exit `2`.
   - The parser MUST distinguish omitted vs explicitly provided empty values (`valuePtr(name) != nil`):
-    - Explicit empty `--store=""`, `init --dir=""`, `init --project=""`, `claim --note=""`, `release --note=""`, `status --note=""`, `resource get -o=""`, `add --priority=""`, `list --type=""`, `list --status=""`, `frontier --type=""`, `q --format=""`, `m --format=""`, `grep --format=""`, `grep --file=""` MUST fail with exit `2` (`invalid_request`).
+    - Explicit empty `--store=""`, `init --dir=""`, `init --project=""`, `claim --note=""`, `release --note=""`, `status --note=""`, `resource get -o=""`, `add --priority=""`, `list --type=""`, `list --status=""`, `frontier --type=""`, `q --format=""`, `m --format=""`, `grep --format=""`, `grep --file=""`, `m --author=""` MUST fail with exit `2` (`invalid_request`).
     - Explicit `--token=""` overrides `AGENTIC_BOARD_TOKEN` to empty (allowing unauthenticated local/Unix override).
     - `update` MUST accept explicit `--field=` to clear optional text fields (`desc`, `ac`, `parent`, `repo`, `assignee`, `branch`, `commit`), reject `--title=`, `--status=`, `--priority=` with exit `2`, and reject bare `update <ID>` with zero update flags with exit `2`.
     - `status` MUST accept `--commit`, `--note`, and `--author`, applying status + optional commit + optional note atomically in one `Update` call.
@@ -454,7 +454,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", and "MAY" in th
 - **`AB-CLI-006` [decided] — Structured JSON & Sanitized Text/Compact Output:**
   - All CLI JSON output (stdout and stderr) MUST be encoded with HTML escaping disabled (`json.Encoder.SetEscapeHTML(false)`).
   - For standard ergonomic subcommands with `--json`, stdout receives a single JSON object and errors write a single `model.Error` JSON object to stderr.
-  - For `q`, `m`, and `grep` in `json` mode (`--format json` or global `--json`), stdout receives a single valid JSON value: a single JSON object or array for a single-statement `q` (e.g. object for `get`/`summary`/`schema`/`guide`/`plan`/`diagnose`/`count`/`resources`; array for `list`/`frontier`/`distinct`), a `MutationResult` object for a single-statement `m`, a 1:1 source-ordered JSON array for multi-statement `;` batches in `q` or `m` (including per-statement error/skipped elements), and a JSON array `[]SearchResult` for `grep`. Pre-execution CLI errors (parse/flag/boundary/confirmation refusals) emit a `model.Error` JSON object on stderr when JSON output is active (`--json` or `--format json`) or a sanitized text error line on stderr otherwise.
+  - For `q`, `m`, and `grep` in `json` mode (`--format json` or global `--json`), stdout receives a single valid JSON value: a single JSON object or array for a single-statement `q` (e.g. object for `get`/`summary`/`schema`/`guide`/`plan`/`diagnose`/`count`/`resources`; array for `list`/`frontier`/`distinct`), a full `MutationResult` object for a single-statement `m`, a 1:1 source-ordered JSON array for multi-statement `;` batches in `q` or `m` (including per-statement error/skipped elements), and a JSON array `[]SearchResult` for `grep`. In `compact`/`llm` mode (default for `m`), `m` MUST emit crisp minimal per-step receipts (`ok`, `op`, `id`, `status`, `revision`, plus `title` on `create`, `assignee` on `claim`, `name` on `remove_resource`, or typed `errors`/`details` on failure/skip) without echoing full element descriptions, checklists, resources, or accumulated notes. Pre-execution CLI errors (parse/flag/boundary/confirmation refusals) emit a `model.Error` JSON object on stderr when JSON output is active (`--json` or `--format json`) or a sanitized text error line on stderr otherwise.
   - In text and `compact`/`llm` modes, every rendered stdout and stderr string MUST neutralize raw terminal control characters (`\x00-\x08`, `\x0b-\x1f` including ANSI `ESC` `\x1b`, `\x7f`, and C1 `U+0080..U+009F`; standard table `cell()` also neutralizes `\r`/`\n`/`\t`, while compact multi-line output preserves `\n` and `\t`) so untrusted element titles, descriptions, notes, or resource content cannot inject terminal escape sequences.
   - `export -` ALWAYS emits raw snapshot JSON to stdout; `resource get <ID> <name>` to stdout (or `-o -`) ALWAYS emits exact unmodified raw payload bytes (even when `--json` is passed).
   - Unusable `plan` and unhealthy `diagnose` MUST write the full structured/text report (without discarding phase/problem/cycle details on unusable plans) to stdout BEFORE writing the exact `unusable_plan` / `unhealthy_board` error to stderr and exiting `1`.
@@ -475,8 +475,8 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", and "MAY" in th
   - `capabilities`: `network: ["127.0.0.1", "localhost"]`, `filesystem: "repo"`, `exec: ["git"]`, `env_read`: `["AGENTIC_BOARD_STORE", "AGENTIC_BOARD_PROJECT", "AGENTIC_BOARD_TOKEN", "AGENTIC_BOARD_AUTHOR", "AGENTIC_BOARD_DATA_DIR", "AGENTIC_BOARD_LISTEN", "AGENTIC_BOARD_UNIX_SOCKET", "USER"]`.
   - `commands`: `agentic-board` (`build`, `go-v1`, `tools/agentic-board/cmd/agentic-board`) and `agentic-board-server` (`build`, `go-v1`, `tools/agentic-board/cmd/agentic-board-server`). `dependencies`: `{}`.
   - MUST pass `haligward skill check .` with `ok: true`, `issues: []`, `quick_validate: 0`, and declared `"skill": "agentic-board"`.
-- **`AB-CLI-010` [decided] — Skill Docs & Lead-Per-Project Worktree Contract:** Root `SKILL.md` (`name: agentic-board`), `references/cli.md`, `references/workflow.md`, and `README.md` MUST document the 3-layer Agent-Facing API (`q`, `m`, `grep`, `schema()`, `guide()`), Lead-per-project DAG ownership, single-repo & multi-repo product roots, isolated Git worktrees, atomic `claim`/`release`/`status --note`, signed commits, and explicit non-ownership of external agent runtimes/session hosts.
-- **`AB-CLI-011` [decided] — Canonical `Makefile` Entrypoints:** `Makefile` MUST expose `build` (compiles `bin/agentic-board` and `bin/agentic-board-server` with `-mod=readonly`), `vet`, `test`, `fuzz`, `mutate`, `skill-check`, and `spec-sync`.
+- **`AB-CLI-010` [decided] — Skill Docs & Lead-Per-Project Worktree Contract:** Root `SKILL.md` (`name: agentic-board`), `references/cli.md`, `references/workflow.md`, and `README.md` MUST document the 3-layer Agent-Facing API (`q`, `m`, `grep`, `schema()`, `guide()`), Lead-per-project DAG ownership, single-repo & multi-repo product roots, isolated Git worktrees, atomic `claim`/`release`/`status --note`, recommending `git commit -S` when signing is configured (else clean `git commit`), adding `.agentic-board/` to `.gitignore`/`.git/info/exclude`, exporting `AGENTIC_BOARD_AUTHOR`, worker `review --commit <sha>` vs solo Lead `done --commit <sha>`, and explicit non-ownership of external agent runtimes/session hosts.
+- **`AB-CLI-011` [decided] — Canonical `Makefile` Entrypoints:** `Makefile` MUST expose `build` (compiles `bin/agentic-board` and `bin/agentic-board-server` with `-mod=readonly` and `-ldflags "-X main.commit=$(VERSION)"` stamping real release/commit version), `vet`, `test`, `fuzz`, `mutate`, `skill-check`, and `spec-sync`.
 - **`AB-CLI-012` [decided] — Layer-1 Query DSL (`q '<query>'`, `schema()`, `guide()`):**
   - `agentic-board q '<query>' [--format compact|llm|json]` MUST execute strictly over `model.DataProvider` (zero direct filesystem access), producing byte-identical results across `LocalProvider`, `RemoteProvider (HTTP)`, and `RemoteProvider (Unix)` for equivalent board state.
   - Default format is `compact` (`agentquery.LLMReadable`), or `json` (`agentquery.HumanReadable`) when global `--json` is set.
@@ -492,7 +492,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", and "MAY" in th
     - Reject duplicate named keys within any statement pre-execution with exit `2` (`invalid_request`).
     - Reserve `dry_run` exclusively for the CLI `--dry-run` flag: if ANY statement contains an inline `dry_run=...` argument in the DSL string, refuse pre-execution with exit `2` (`invalid_request`) and zero mutations.
     - Destructive safety: inspect ALL parsed AST statements (never raw `;` splitting); if ANY statement targets a destructive mutation (`delete`, `remove_resource`) and neither `--confirm` nor `--dry-run` is set, refuse pre-execution with exit `2` (`invalid_request`, confirmation-specific message) and zero mutations.
-  - MUST register 11 mutations with `MutationWithMetadata` (`Required`, `Enum`, `Destructive`, `Idempotent`, `Examples`): `create` (0 positional args), and 10 ID-scoped mutations taking positional `id` only (`update`, `status`, `claim`, `release`, `link`, `unlink`, `note`, `check`, `delete` [`Destructive: true`], `remove_resource` [`Destructive: true`]). Enum parameters (`type`, `status`, `priority`, `op`) MUST be validated before handler execution (including if supplied positionally) and populate `code: "INVALID_VALUE"`, `allowed_values`, and `hint`; unknown named args (`UNKNOWN_ARGUMENT`), unexpected positional args (`UNEXPECTED_ARGUMENT`), and missing required args (`REQUIRED`) fail with exit `2`.
+  - MUST register 11 mutations with `MutationWithMetadata` (`Required`, `Enum`, `Destructive`, `Idempotent`, `Examples`): `create` (0 positional args, accepting optional `checks=[...]` JSON string array matching `add --check`), and 10 ID-scoped mutations taking positional `id` only (`update`, `status`, `claim`, `release`, `link`, `unlink`, `note`, `check`, `delete` [`Destructive: true`], `remove_resource` [`Destructive: true`]; `note`, `status`, `claim`, and `release` accept optional `author="..."` and honor `--author` / `AGENTIC_BOARD_AUTHOR` consistently across batches). Enum parameters (`type`, `status`, `priority`, `op`) MUST be validated before handler execution (including if supplied positionally) and populate `code: "INVALID_VALUE"`, `allowed_values`, and `hint`; unknown named args (`UNKNOWN_ARGUMENT`), unexpected positional args (`UNEXPECTED_ARGUMENT`), and missing required args (`REQUIRED`) fail with exit `2`.
   - Dry-run: when `--dry-run` is set, inject exactly one authoritative `dry_run=true` per parsed AST statement (preserving quoted `;` literals); handlers validate inputs/targets and verify `--if-match` against current `Info().Revision` without invoking any mutating `DataProvider` method.
   - Fail-stop batched execution & CAS chaining: execute statements sequentially and STOP immediately after the first failed statement:
     - When `--if-match N` is supplied, statement 1 passes `expected = N`; after each non-dry-run succeeding mutation yielding revision `R'`, advance `expected = R'` for the next statement so an uncontended batch succeeds monotonically while any concurrent external write interleaving between statements fails closed with `revision_conflict`.
@@ -709,7 +709,7 @@ os.Args[1:]
 
 ### CONF-004: CLI, Agent-Facing API & Haligward Skill Executable Conformance Suite
 
-- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r6` (`rev_u3cd5kscxv5iqre77panqpenhq`)
+- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r6` (`rev_u3cd5kscxv5iqre77panqpenhq`)
 - **Grounded On:** `SPEC-005`
 
 # CONF-004: CLI, Agent-Facing API & Haligward Skill Executable Conformance Suite
