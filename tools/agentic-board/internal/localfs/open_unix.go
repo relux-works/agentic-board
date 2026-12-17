@@ -11,7 +11,7 @@ import (
 const openNoFollowFlags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
 
 func isIgnorableDirSyncErr(err error) bool {
-	return errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EROFS)
+	return errors.Is(err, syscall.EINVAL)
 }
 
 func openParentDirForSync(path string) (*os.File, error) {

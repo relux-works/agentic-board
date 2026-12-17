@@ -18,8 +18,16 @@ import (
 const blobsDirName = "blobs"
 
 type diskBlobs struct {
-	root *os.Root
-	hook fsHook
+	root    *os.Root
+	hook    fsHook
+	dirSync func(name string, dir *os.Root) error
+}
+
+func (d diskBlobs) syncDir(name string, dir *os.Root) error {
+	if d.dirSync != nil {
+		return d.dirSync(name, dir)
+	}
+	return syncRootDir(dir)
 }
 
 func (d diskBlobs) emit(event string) error {
@@ -176,6 +184,26 @@ func (d diskBlobs) ReadBlob(ctx context.Context, sha string) (io.ReadCloser, err
 	if err != nil {
 		return nil, err
 	}
+	// Verify bounded size and SHA-256 on the opened descriptor, then rewind so
+	// callers receive verified bytes with full FD isolation across concurrent GC.
+	h := sha256.New()
+	n, copyErr := io.Copy(h, io.LimitReader(f, model.MaxResourceBytes+1))
+	if copyErr != nil {
+		_ = f.Close()
+		return nil, model.WrapError(model.CodeStorageError, "verify blob content", copyErr)
+	}
+	if n > model.MaxResourceBytes {
+		_ = f.Close()
+		return nil, model.NewError(model.CodePayloadTooLarge, "blob exceeds size limit")
+	}
+	if hex.EncodeToString(h.Sum(nil)) != sha {
+		_ = f.Close()
+		return nil, model.NewError(model.CodeStorageError, "blob digest mismatch: "+sha)
+	}
+	if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
+		_ = f.Close()
+		return nil, model.WrapError(model.CodeStorageError, "rewind verified blob", seekErr)
+	}
 	return f, nil
 }
 
@@ -201,25 +229,38 @@ func (s *stagedBlobs) StageBlob(sha string, data []byte) error {
 }
 
 // collectReferencedDigests extracts the set of SHA-256 digests referenced by
-// all file resources in state.
-func collectReferencedDigests(s *model.BoardState) map[string]int64 {
+// all file resources in state, rejecting malformed digests or conflicting sizes.
+func collectReferencedDigests(s *model.BoardState) (map[string]int64, error) {
 	refs := make(map[string]int64)
 	for _, el := range s.Elements {
 		for _, r := range el.Resources {
-			if r.Kind == model.ResourceKindFile {
-				refs[r.SHA256] = r.Size
+			if r.Kind != model.ResourceKindFile {
+				continue
 			}
+			if !model.ValidSHA256(r.SHA256) || r.Size < 0 || r.Size > model.MaxResourceBytes {
+				return nil, model.NewError(model.CodeStorageError, "invalid file resource metadata for digest "+r.SHA256)
+			}
+			if prev, exists := refs[r.SHA256]; exists && prev != r.Size {
+				return nil, model.NewError(model.CodeStorageError, "conflicting sizes for blob digest "+r.SHA256)
+			}
+			refs[r.SHA256] = r.Size
 		}
 	}
-	return refs
+	return refs, nil
 }
 
-// publishBlobs ensures every digest referenced by nextState exists durably in
-// blobs/<sha256> and executes a mandatory blobs/ directory sync whenever any
-// blob is newly published or reused.
-func (d diskBlobs) publishBlobs(refs map[string]int64, staged map[string][]byte) error {
-	if len(refs) == 0 {
+// publishBlobs ensures every staged digest referenced by nextState exists
+// durably in blobs/<sha256> and executes a mandatory blobs/ directory sync
+// whenever any blob is published or reused. Unstaged missing blobs from an
+// already-degraded board are NOT rejected here so degraded-state repair
+// (removing/restoring resources one at a time) can proceed to Step 4's
+// completeness gate without deadlocking.
+func (d diskBlobs) publishBlobs(ctx context.Context, refs map[string]int64, staged map[string][]byte) error {
+	if len(refs) == 0 && len(staged) == 0 {
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	blobs, err := openSubdirSafe(d.root, blobsDirName, true, model.CodeInvalidResource)
 	if err != nil {
@@ -234,6 +275,9 @@ func (d diskBlobs) publishBlobs(refs map[string]int64, staged map[string][]byte)
 	slices.Sort(digests)
 
 	for _, sha := range digests {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if !model.ValidSHA256(sha) {
 			return model.NewError(model.CodeInvalidResource, "invalid blob digest: "+sha)
 		}
@@ -241,6 +285,15 @@ func (d diskBlobs) publishBlobs(refs map[string]int64, staged map[string][]byte)
 		existing, err := readBoundedRegular(blobs, sha, model.MaxResourceBytes, model.CodeInvalidResource)
 		if err == nil {
 			if int64(len(existing)) != wantSize || sha256Hex(existing) != sha {
+				if data, hasStaged := staged[sha]; hasStaged {
+					if int64(len(data)) != wantSize || sha256Hex(data) != sha {
+						return model.NewError(model.CodeStorageError, "staged blob mismatch: "+sha)
+					}
+					if err := d.writeBlobFile(blobs, sha, data); err != nil {
+						return err
+					}
+					continue
+				}
 				return model.NewError(model.CodeStorageError, "existing blob corrupt: "+sha)
 			}
 			continue
@@ -250,16 +303,21 @@ func (d diskBlobs) publishBlobs(refs map[string]int64, staged map[string][]byte)
 		}
 		data, ok := staged[sha]
 		if !ok {
-			return model.NewError(model.CodeStorageError, "missing staged payload for blob: "+sha)
+			// Preserve repairability of degraded boards; Step 4 completeness gate
+			// will fail closed and prevent GC while allowing the manifest repair.
+			continue
 		}
 		if err := d.writeBlobFile(blobs, sha, data); err != nil {
 			return err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := d.emit("blobs_dir_sync"); err != nil {
 		return model.WrapError(model.CodeStorageError, "sync blobs directory", err)
 	}
-	if err := syncRootDir(blobs); err != nil {
+	if err := d.syncDir("blobs", blobs); err != nil {
 		return model.WrapError(model.CodeStorageError, "sync blobs directory", err)
 	}
 	return nil
@@ -320,7 +378,10 @@ func (d diskBlobs) verifyCompleteness(s *model.BoardState) (refs map[string]int6
 	if err := d.emit("completeness_verify"); err != nil {
 		return nil, nil, model.WrapError(model.CodeStorageError, "completeness verification failed", err)
 	}
-	refs = collectReferencedDigests(s)
+	refs, err = collectReferencedDigests(s)
+	if err != nil {
+		return nil, nil, err
+	}
 	blobs, err := openSubdirSafe(d.root, blobsDirName, false, model.CodeStorageError)
 	if errors.Is(err, fs.ErrNotExist) {
 		if len(refs) > 0 {
@@ -333,20 +394,9 @@ func (d diskBlobs) verifyCompleteness(s *model.BoardState) (refs map[string]int6
 	}
 	defer blobs.Close()
 
-	digests := make([]string, 0, len(refs))
-	for sha := range refs {
-		digests = append(digests, sha)
-	}
-	slices.Sort(digests)
-	for _, sha := range digests {
-		data, err := readBoundedRegular(blobs, sha, model.MaxResourceBytes, model.CodeStorageError)
-		if err != nil {
-			return nil, nil, model.WrapError(model.CodeStorageError, "missing or unreadable sibling blob: "+sha, err)
-		}
-		if int64(len(data)) != refs[sha] || sha256Hex(data) != sha {
-			return nil, nil, model.NewError(model.CodeStorageError, "corrupt sibling blob: "+sha)
-		}
-	}
+	// Enumerate blobs/ FIRST and require exact canonical case-sensitive directory
+	// entry names for every referenced digest so case-insensitive filesystems
+	// (e.g. APFS) can NEVER pass verification on an uppercase entry and unlink it in GC.
 	if err := d.emit("blobs_enumerate"); err != nil {
 		return nil, nil, model.WrapError(model.CodeStorageError, "enumerate blobs directory", err)
 	}
@@ -360,6 +410,28 @@ func (d diskBlobs) verifyCompleteness(s *model.BoardState) (refs map[string]int6
 		return nil, nil, model.WrapError(model.CodeStorageError, "enumerate blobs directory", err)
 	}
 	slices.Sort(blobEntries)
+	entrySet := make(map[string]bool, len(blobEntries))
+	for _, entry := range blobEntries {
+		entrySet[entry] = true
+	}
+
+	digests := make([]string, 0, len(refs))
+	for sha := range refs {
+		digests = append(digests, sha)
+	}
+	slices.Sort(digests)
+	for _, sha := range digests {
+		if !entrySet[sha] {
+			return nil, nil, model.NewError(model.CodeStorageError, "missing exact canonical blob entry: "+sha)
+		}
+		data, err := readBoundedRegular(blobs, sha, model.MaxResourceBytes, model.CodeStorageError)
+		if err != nil {
+			return nil, nil, model.WrapError(model.CodeStorageError, "missing or unreadable sibling blob: "+sha, err)
+		}
+		if int64(len(data)) != refs[sha] || sha256Hex(data) != sha {
+			return nil, nil, model.NewError(model.CodeStorageError, "corrupt sibling blob: "+sha)
+		}
+	}
 	return refs, blobEntries, nil
 }
 
@@ -411,7 +483,7 @@ func (d diskBlobs) retireOrphans(refs map[string]int64, blobEntries []string) er
 				if firstErr == nil {
 					firstErr = err
 				}
-			} else if err := syncRootDir(blobs); err != nil && firstErr == nil {
+			} else if err := d.syncDir("gc_blobs", blobs); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
@@ -461,7 +533,7 @@ func (d diskBlobs) retireOrphans(refs map[string]int64, blobEntries []string) er
 			if firstErr == nil {
 				firstErr = err
 			}
-		} else if err := syncRootDir(d.root); err != nil && firstErr == nil {
+		} else if err := d.syncDir("gc_root", d.root); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -471,7 +543,10 @@ func (d diskBlobs) retireOrphans(refs map[string]int64, blobEntries []string) er
 // hasOrphanCandidates reports whether any stray .board-* temp file or any
 // unreferenced blob entry exists in the store (independently of .tmp-* presence).
 func (d diskBlobs) hasOrphanCandidates(s *model.BoardState) (bool, error) {
-	refs := collectReferencedDigests(s)
+	refs, err := collectReferencedDigests(s)
+	if err != nil {
+		return false, err
+	}
 	rootDir, err := d.root.Open(".")
 	if err != nil {
 		return false, err

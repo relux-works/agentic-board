@@ -106,8 +106,8 @@ func (e *Engine) Info(ctx context.Context) (model.BoardInfo, error) {
 }
 
 func (e *Engine) Get(ctx context.Context, id string) (model.Element, model.Revision, error) {
-	if strings.TrimSpace(id) == "" {
-		return model.Element{}, 0, invalid("element ID required")
+	if !model.ValidElementID(id) {
+		return model.Element{}, 0, invalid("invalid element ID")
 	}
 	var (
 		got model.Element
@@ -126,6 +126,18 @@ func (e *Engine) Get(ctx context.Context, id string) (model.Element, model.Revis
 		return model.Element{}, 0, err
 	}
 	return got, rev, nil
+}
+
+// MatchesSearch reports whether el matches a case-insensitive substring needle
+// across ID, title, description, and acceptance criteria (AB-DOM-015).
+func MatchesSearch(el model.Element, needle string) bool {
+	if needle == "" {
+		return true
+	}
+	return strings.Contains(
+		strings.ToLower(strings.Join([]string{el.ID, el.Title, el.Description, el.AcceptanceCriteria}, " ")),
+		strings.ToLower(needle),
+	)
 }
 
 func (e *Engine) List(ctx context.Context, f model.ListFilter) ([]model.Element, model.Revision, error) {
@@ -149,7 +161,7 @@ func (e *Engine) List(ctx context.Context, f model.ListFilter) ([]model.Element,
 			if f.Label != "" && !slices.Contains(el.Labels, strings.ToLower(strings.TrimSpace(f.Label))) {
 				continue
 			}
-			if f.Search != "" && !strings.Contains(strings.ToLower(strings.Join([]string{el.ID, el.Title, el.Description, el.AcceptanceCriteria}, " ")), strings.ToLower(f.Search)) {
+			if f.Search != "" && !MatchesSearch(*el, f.Search) {
 				continue
 			}
 			if f.Blocked != nil && g.blocked(el) != *f.Blocked {
@@ -167,8 +179,8 @@ func (e *Engine) List(ctx context.Context, f model.ListFilter) ([]model.Element,
 }
 
 func (e *Engine) mutate(ctx context.Context, id string, expected *model.Revision, fn func(*model.BoardState, *model.Element) error) (model.Element, model.Revision, error) {
-	if strings.TrimSpace(id) == "" {
-		return model.Element{}, 0, invalid("element ID required")
+	if !model.ValidElementID(id) {
+		return model.Element{}, 0, invalid("invalid element ID")
 	}
 	var result model.Element
 	rev, err := e.write(ctx, expected, func(s *model.BoardState, _ BlobStager) error {
@@ -345,12 +357,6 @@ func (e *Engine) Update(ctx context.Context, id string, p model.UpdatePatch, exp
 		if strings.TrimSpace(el.Title) == "" || !model.ValidStatus(el.Status) || !model.ValidPriority(el.Priority) {
 			return invalid("invalid title, status, or priority")
 		}
-		if p.ParentID != nil {
-			el.ParentID = key(*p.ParentID)
-			if err := newGraph(s).validate(); err != nil {
-				return err
-			}
-		}
 		if oldStatus != el.Status {
 			g := newGraph(s)
 			if (el.Status == model.StatusInProgress || el.Status == model.StatusReview || el.Status == model.StatusDone) && g.blocked(el) {
@@ -371,6 +377,12 @@ func (e *Engine) Update(ctx context.Context, id string, p model.UpdatePatch, exp
 				}
 			}
 		}
+		if p.ParentID != nil {
+			el.ParentID = key(*p.ParentID)
+			if err := newGraph(s).validate(); err != nil {
+				return err
+			}
+		}
 		labels := model.NormalizeLabels(append(slices.Clone(el.Labels), p.AddLabels...))
 		remove := model.NormalizeLabels(p.RemoveLabels)
 		el.Labels = slices.DeleteFunc(labels, func(l string) bool { return slices.Contains(remove, l) })
@@ -385,8 +397,8 @@ func (e *Engine) Update(ctx context.Context, id string, p model.UpdatePatch, exp
 }
 
 func (e *Engine) Delete(ctx context.Context, id string, expected *model.Revision) (model.Revision, error) {
-	if strings.TrimSpace(id) == "" {
-		return 0, invalid("element ID required")
+	if !model.ValidElementID(id) {
+		return 0, invalid("invalid element ID")
 	}
 	return e.write(ctx, expected, func(s *model.BoardState, _ BlobStager) error {
 		el, err := lookup(s, id)
@@ -404,8 +416,8 @@ func (e *Engine) Delete(ctx context.Context, id string, expected *model.Revision
 }
 
 func (e *Engine) Link(ctx context.Context, id, dep string, expected *model.Revision) (model.Element, model.Revision, error) {
-	if strings.TrimSpace(id) == "" || strings.TrimSpace(dep) == "" {
-		return model.Element{}, 0, invalid("element ID and blocker ID required")
+	if !model.ValidElementID(id) || !model.ValidElementID(dep) {
+		return model.Element{}, 0, invalid("valid element ID and blocker ID required")
 	}
 	return e.mutate(ctx, id, expected, func(s *model.BoardState, el *model.Element) error {
 		blocker, err := lookup(s, dep)
@@ -416,6 +428,12 @@ func (e *Engine) Link(ctx context.Context, id, dep string, expected *model.Revis
 			return model.NewError(model.CodeDependencyCycle, "cannot link element to itself")
 		}
 		gBefore := newGraph(s)
+		if !gBefore.validParent(el) {
+			return model.NewError(model.CodeInvalidParent, "invalid parent for "+el.ID)
+		}
+		if !gBefore.validParent(blocker) {
+			return model.NewError(model.CodeInvalidParent, "invalid parent for "+blocker.ID)
+		}
 		if err := gBefore.checkAncestry(el.ID, blocker.ID); err != nil {
 			return err
 		}

@@ -160,6 +160,88 @@ func TestQuerySchemaGuideFiltersSortBatchAndTypedErrors(t *testing.T) {
 	if !strings.Contains(string(batchOut), "not_found") || !strings.Contains(string(batchOut), "VALIDATION_ERROR") {
 		t.Fatalf("batch output missing typed error objects: %s", batchOut)
 	}
+
+	// 7. summary() omits transport-specific mode field for local/remote parity.
+	sumOut, err := eng.Query(ctx, `summary()`, agentquery.HumanReadable)
+	if err != nil {
+		t.Fatalf("summary(): %v", err)
+	}
+	var sumMap map[string]any
+	if err := json.Unmarshal(sumOut, &sumMap); err != nil {
+		t.Fatalf("unmarshal summary: %v", err)
+	}
+	if _, hasMode := sumMap["mode"]; hasMode {
+		t.Fatalf("summary() must omit transport-specific mode field: %s", sumOut)
+	}
+
+	// 8. list(search=...) matches domain.List (ID, Title, Description, AcceptanceCriteria; NOT notes-only).
+	outByID, err := eng.Query(ctx, `list(search="TASK-002") { id }`, agentquery.HumanReadable)
+	if err != nil || !strings.Contains(string(outByID), "TASK-002") {
+		t.Fatalf("search by ID failed: err=%v out=%s", err, outByID)
+	}
+	outNoteOnly, err := eng.Query(ctx, `list(search="CAS path") { id }`, agentquery.HumanReadable)
+	if err != nil || string(outNoteOnly) != "[]" {
+		t.Fatalf("search matched note-only text diverging from domain.List: err=%v out=%s", err, outNoteOnly)
+	}
+}
+
+type churningSummaryProvider struct {
+	model.DataProvider
+	rev atomic.Uint64
+}
+
+func (p *churningSummaryProvider) Info(ctx context.Context) (model.BoardInfo, error) {
+	info, err := p.DataProvider.Info(ctx)
+	info.Revision = model.Revision(p.rev.Add(1))
+	return info, err
+}
+
+func (p *churningSummaryProvider) Frontier(ctx context.Context, opts model.FrontierOptions) ([]model.FrontierItem, model.Revision, error) {
+	items, _, err := p.DataProvider.Frontier(ctx, opts)
+	return items, model.Revision(p.rev.Add(1)), err
+}
+
+func TestSummaryRevisionChurnAndDryRunValidationRegressions(t *testing.T) {
+	ctx := context.Background()
+	store := seedDeterministicBoard(t)
+
+	// 1. summary() fails closed with ErrUnavailable under continuous revision churn.
+	churn := &churningSummaryProvider{DataProvider: store}
+	if _, err := agentapi.New(churn).Query(ctx, `summary()`, agentquery.HumanReadable); !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("summary() under churn = %v, want ErrUnavailable", err)
+	}
+
+	// 2. Empty blocked_by CSV entries rejected cleanly before writes.
+	eng := agentapi.New(store)
+	infoBefore, _ := store.Info(ctx)
+	for _, bad := range []string{
+		`create(type=task, title="EmptyBlocker", blocked_by="")`,
+		`create(type=task, title="TrailingComma", blocked_by="TASK-001,")`,
+	} {
+		if _, err := eng.Mutate(ctx, bad, agentapi.MutateOptions{Mode: agentquery.HumanReadable}); !errors.Is(err, model.ErrInvalidRequest) {
+			t.Fatalf("%s = %v, want ErrInvalidRequest", bad, err)
+		}
+	}
+
+	// 3. --dry-run rejects nonexistent parent/blocker, out-of-range checklist index, absent resource, and referenced delete with 0 writes!
+	for _, tc := range []struct {
+		expr string
+		want *model.Error
+	}{
+		{`create(type=task, title="BadParent", parent=EPIC-999)`, model.ErrInvalidParent},
+		{`create(type=task, title="BadBlocker", blocked_by="TASK-999")`, model.ErrNotFound},
+		{`check(TASK-001, op=done, index=99)`, model.ErrInvalidRequest},
+		{`remove_resource(TASK-001, name="absent.txt")`, model.ErrNotFound},
+		{`delete(TASK-001)`, model.ErrDependencyConflict},
+	} {
+		if _, err := eng.Mutate(ctx, tc.expr, agentapi.MutateOptions{DryRun: true, Mode: agentquery.HumanReadable}); !errors.Is(err, tc.want) {
+			t.Fatalf("dry-run %q = %v, want %v", tc.expr, err, tc.want)
+		}
+	}
+	infoAfter, _ := store.Info(ctx)
+	if infoAfter.Revision != infoBefore.Revision {
+		t.Fatalf("dry-run/refused calls mutated board: rev %d -> %d", infoBefore.Revision, infoAfter.Revision)
+	}
 }
 
 func TestMutationBatchCASFailStopDryRunConfirmAndAllowedValues(t *testing.T) {
@@ -285,6 +367,7 @@ type grepFixtureProvider struct {
 	elements      []model.Element
 	readCalls     atomic.Int64
 	bytesConsumed atomic.Int64
+	readers       []*countingReader
 	readFn        func(id, name string) (model.Resource, io.ReadCloser, model.Revision, error)
 }
 
@@ -296,7 +379,9 @@ func (p *grepFixtureProvider) ReadResource(_ context.Context, id, name string) (
 	p.readCalls.Add(1)
 	res, rc, rev, err := p.readFn(id, name)
 	if rc != nil {
-		return res, &countingReader{r: rc, total: &p.bytesConsumed}, rev, err
+		cr := &countingReader{r: rc, total: &p.bytesConsumed}
+		p.readers = append(p.readers, cr)
+		return res, cr, rev, err
 	}
 	return res, nil, rev, err
 }
@@ -325,25 +410,31 @@ func TestGrepCapsSnapshotConsistencyBinarySkipAndSanitization(t *testing.T) {
 		}
 	}
 
-	// 2. Exact 256 KiB matched vs 256 KiB + 1 skipped, invalid UTF-8 without NUL skipped, NUL binary skipped,
-	//    concurrent oversized replacement skipped, same-size revision-mismatch (N -> N+1) skipped,
-	//    nonmatching --file triggers 0 ReadResource calls, and compact output neutralizes raw ESC/C1.
+	// 2. Exact 256 KiB matched vs exact 256 KiB + 1 skipped, invalid UTF-8 without NUL skipped, NUL binary skipped,
+	//    concurrent oversized replacement skipped, independent revision-only mismatch (same SHA!) AND digest-only
+	//    mismatch (same rev!) skipped, nonmatching --file triggers 0 ReadResource calls, every opened reader is closed,
+	//    and compact output neutralizes raw ESC/C1.
 	exact256K := append(bytes.Repeat([]byte("a"), int(agentapi.MaxGrepFileBytes)-7), []byte("NEEDLE\n")...)
-	over256K := append(bytes.Repeat([]byte("a"), int(agentapi.MaxGrepFileBytes)), []byte("NEEDLE")...)
+	over256K := append([]byte("NEEDLE\n"), bytes.Repeat([]byte("a"), int(agentapi.MaxGrepFileBytes)+1-7)...)
+	if int64(len(over256K)) != agentapi.MaxGrepFileBytes+1 {
+		t.Fatalf("over256K length = %d, want %d", len(over256K), agentapi.MaxGrepFileBytes+1)
+	}
 	invalidUTF8 := []byte("NEEDLE \xff\xfe invalid utf8 no nul\n")
 	nulBinary := []byte("NEEDLE \x00 binary\n")
 	escText := []byte("NEEDLE \x1b[31mRED\x1b[0m \u0085 end\n")
-	origSameSize := []byte("ORIG_CONTENT_1234")
-	replacedSameSize := []byte("NEEDLE_REPLACED_1") // exact same length!
+	revOnlyContent := []byte("NEEDLE_REV_ONLY_1")
+	origDigestContent := []byte("ORIG_DIGEST_12345")
+	replacedDigestContent := []byte("NEEDLE_DIGEST_999") // exact same length!
 
 	blobs := map[string][]byte{
-		"exact.txt":    exact256K,
-		"over.txt":     over256K,
-		"badutf8.txt":  invalidUTF8,
-		"nulbin.txt":   nulBinary,
-		"esc.txt":      escText,
-		"samesize.txt": origSameSize,
-		"overswap.txt": []byte("small"),
+		"exact.txt":      exact256K,
+		"over.txt":       over256K,
+		"badutf8.txt":    invalidUTF8,
+		"nulbin.txt":     nulBinary,
+		"esc.txt":        escText,
+		"revonly.txt":    revOnlyContent,
+		"digestonly.txt": origDigestContent,
+		"overswap.txt":   []byte("small"),
 	}
 	var resources []model.Resource
 	for name, b := range blobs {
@@ -359,10 +450,14 @@ func TestGrepCapsSnapshotConsistencyBinarySkipAndSanitization(t *testing.T) {
 	}
 	fp.readFn = func(id, name string) (model.Resource, io.ReadCloser, model.Revision, error) {
 		switch name {
-		case "samesize.txt":
-			// Concurrent same-size replacement at rev N+1!
-			return model.Resource{Name: name, Kind: model.ResourceKindFile, SHA256: shaHexOf(replacedSameSize), Size: int64(len(replacedSameSize))},
-				io.NopCloser(bytes.NewReader(replacedSameSize)), 11, nil
+		case "revonly.txt":
+			// Independent revision-only mismatch: SAME SHA & size, different revision (11 != 10)!
+			return model.Resource{Name: name, Kind: model.ResourceKindFile, SHA256: shaHexOf(revOnlyContent), Size: int64(len(revOnlyContent))},
+				io.NopCloser(bytes.NewReader(revOnlyContent)), 11, nil
+		case "digestonly.txt":
+			// Independent digest-only mismatch: SAME revision (10) & size, different SHA!
+			return model.Resource{Name: name, Kind: model.ResourceKindFile, SHA256: shaHexOf(replacedDigestContent), Size: int64(len(replacedDigestContent))},
+				io.NopCloser(bytes.NewReader(replacedDigestContent)), 10, nil
 		case "overswap.txt":
 			// Concurrent oversized replacement (16 MiB) at same rev!
 			big := bytes.Repeat([]byte("NEEDLE\n"), 50000)
@@ -394,13 +489,18 @@ func TestGrepCapsSnapshotConsistencyBinarySkipAndSanitization(t *testing.T) {
 	if !strings.Contains(outStr, "exact.txt") || !strings.Contains(outStr, "esc.txt") {
 		t.Fatalf("expected exact.txt and esc.txt matches, got:\n%s", outStr)
 	}
-	for _, forbidden := range []string{"over.txt", "badutf8.txt", "nulbin.txt", "samesize.txt", "overswap.txt"} {
+	for _, forbidden := range []string{"over.txt", "badutf8.txt", "nulbin.txt", "revonly.txt", "digestonly.txt", "overswap.txt"} {
 		if strings.Contains(outStr, forbidden) {
 			t.Fatalf("forbidden resource %s appeared in grep output:\n%s", forbidden, outStr)
 		}
 	}
 	if bytes.Contains(compactOut, []byte{0x1b}) || strings.ContainsRune(outStr, '\u0085') {
 		t.Fatalf("compact grep output leaked raw ESC or C1 control: %q", compactOut)
+	}
+	for i, cr := range fp.readers {
+		if !cr.closed.Load() {
+			t.Fatalf("reader %d was not closed after grep", i)
+		}
 	}
 
 	// 3. Hard 4 MiB aggregate budget test with instrumented reader (including binary byte charging):
@@ -449,18 +549,47 @@ func TestGrepCapsSnapshotConsistencyBinarySkipAndSanitization(t *testing.T) {
 func FuzzAgentQueryDSL(f *testing.F) {
 	f.Add(`schema()`, `create(type=task, title="x")`, `NEEDLE`, `*.md`)
 	f.Add(`list(); create(type=task, title="x")`, `create(type=task, title="a;b"); delete(TASK-001)`, `[bad`, `[bad`)
-	f.Add(`get(TASK-001) { overview }`, `delete(TASK-001, dry_run=false)`, ``, ``)
+	f.Add(`get(TASK-001) { overview }`, `delete(TASK-001, dry_run=false)`, strings.Repeat("a", 1025), ``)
 	eng := agentapi.New(nil)
+	// Derive complete registered mutation set dynamically from schema() metadata.
+	rawSchema, err := eng.Query(context.Background(), `schema()`, agentquery.HumanReadable)
+	if err != nil {
+		f.Fatalf("schema(): %v", err)
+	}
+	var sch struct {
+		MutationMetadata map[string]struct {
+			Destructive bool `json:"destructive"`
+		} `json:"mutationMetadata"`
+	}
+	if err := json.Unmarshal(rawSchema, &sch); err != nil || len(sch.MutationMetadata) != 11 {
+		f.Fatalf("unexpected mutationMetadata: err=%v count=%d", err, len(sch.MutationMetadata))
+	}
 	f.Fuzz(func(t *testing.T, q, m, pat, glob string) {
 		if ast, err := eng.ValidateQuery(q); err == nil {
 			for _, st := range ast.Statements {
-				if st.Operation == "delete" || st.Operation == "create" || st.Operation == "remove_resource" {
+				if _, isMut := sch.MutationMetadata[st.Operation]; isMut {
 					t.Fatalf("ValidateQuery admitted mutation %q from %q", st.Operation, q)
 				}
 			}
+		} else if !errors.Is(err, model.ErrInvalidRequest) {
+			t.Fatalf("ValidateQuery returned non-ErrInvalidRequest: %v", err)
 		}
-		_, _ = eng.ValidateMutation(m, agentapi.MutateOptions{})
-		_, _ = agentapi.ValidateSearchInput(pat, agentquery.SearchOptions{FileGlob: glob})
+		if ast, err := eng.ValidateMutation(m, agentapi.MutateOptions{}); err == nil {
+			for _, st := range ast.Statements {
+				meta, isMut := sch.MutationMetadata[st.Operation]
+				if !isMut {
+					t.Fatalf("ValidateMutation admitted non-mutation %q from %q", st.Operation, m)
+				}
+				if meta.Destructive {
+					t.Fatalf("ValidateMutation admitted unconfirmed destructive %q from %q", st.Operation, m)
+				}
+			}
+		} else if !errors.Is(err, model.ErrInvalidRequest) {
+			t.Fatalf("ValidateMutation returned non-ErrInvalidRequest: %v", err)
+		}
+		if _, err := agentapi.ValidateSearchInput(pat, agentquery.SearchOptions{FileGlob: glob}); err != nil && !errors.Is(err, model.ErrInvalidRequest) {
+			t.Fatalf("ValidateSearchInput returned non-ErrInvalidRequest: %v", err)
+		}
 	})
 }
 
@@ -492,8 +621,12 @@ func TestMutKill_AgentAPI_ReservedDryRunAndDupKeys(t *testing.T) {
 	if _, err := eng.ValidateMutation(`delete(TASK-001, dry_run=false)`, agentapi.MutateOptions{DryRun: true}); !errors.Is(err, model.ErrInvalidRequest) {
 		t.Fatalf("MUTATION_KILL:agentapi-reserved-dryrun accepted inline dry_run: %v", err)
 	}
+}
+
+func TestMutKill_AgentAPI_DupKeyRefusal(t *testing.T) {
+	eng := agentapi.New(nil)
 	if _, err := eng.ValidateMutation(`create(type=task, type=bug, title="X")`, agentapi.MutateOptions{}); !errors.Is(err, model.ErrInvalidRequest) {
-		t.Fatalf("MUTATION_KILL:agentapi-reserved-dryrun accepted duplicate key: %v", err)
+		t.Fatalf("MUTATION_KILL:agentapi-dup-key-refusal accepted duplicate key: %v", err)
 	}
 }
 

@@ -83,10 +83,16 @@ func parseArgs(args []string, lookupEnv func(string) (string, bool), errOut io.W
 			return flagVal, true, nil
 		}
 		if envVal, ok := lookupEnv(envKey); ok {
-			trimmed := strings.TrimSpace(envVal)
-			if trimmed != "" {
+			if name == "token" {
+				if envVal == "" {
+					return "", false, nil
+				}
 				return envVal, true, nil
 			}
+			if strings.TrimSpace(envVal) == "" {
+				return "", true, fmt.Errorf("%s must not be empty", envKey)
+			}
+			return envVal, true, nil
 		}
 		return "", false, nil
 	}
@@ -200,19 +206,14 @@ func (p *storePool) openProject(ctx context.Context, projectID string, create bo
 	if err := p.checkProjectDirSafe(projectID, create); err != nil {
 		return nil, err
 	}
-	dir := filepath.Join(p.absData, projectID)
 	var (
 		s   *localfs.Store
 		err error
 	)
 	if create {
-		s, err = localfs.InitWithContext(ctx, dir, projectID)
+		s, err = localfs.InitInRoot(ctx, p.dataRoot, p.absData, projectID, projectID)
 	} else {
-		s, err = localfs.OpenWithProject(ctx, dir, projectID)
-		if errors.Is(err, model.ErrInvalidRequest) {
-			// Route project ID vs manifest project mismatch is a server storage integrity refusal.
-			err = model.NewError(model.CodeStorageError, "project manifest identity mismatch")
-		}
+		s, err = localfs.OpenInRoot(ctx, p.dataRoot, p.absData, projectID, projectID, model.CodeStorageError)
 	}
 	if err != nil {
 		return nil, err
@@ -222,9 +223,8 @@ func (p *storePool) openProject(ctx context.Context, projectID string, create bo
 	if existing, ok := p.stores[projectID]; ok {
 		p.mu.Unlock()
 		_ = s.Close()
-		if create {
-			return nil, model.NewError(model.CodeAlreadyExists, "project already exists")
-		}
+		// If create succeeded at InitInRoot and a concurrent reader populated the
+		// cache before this lock, preserve the successful creation result.
 		return sharedProvider{existing}, nil
 	}
 	p.stores[projectID] = s

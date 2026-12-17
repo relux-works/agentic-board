@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -9,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"unicode"
 	"unicode/utf8"
 
@@ -139,6 +141,31 @@ func (s *commandRun) importSnapshot(ctx context.Context, p model.DataProvider) e
 	return s.revision(p.Import(ctx, snapshot, s.expected))
 }
 
+type parentDirHandle interface {
+	Sync() error
+	Close() error
+}
+
+var openParentDir = func(dir string) (parentDirHandle, error) {
+	return os.Open(dir)
+}
+
+func syncParentDir(dir string) error {
+	d, err := openParentDir(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	if errors.Is(syncErr, syscall.EINVAL) {
+		syncErr = nil
+	}
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
 // Publish complete files atomically with file sync and parent directory sync.
 func writeFile(targetPath string, write func(*os.File) error) error {
 	dir := filepath.Dir(targetPath)
@@ -168,9 +195,11 @@ func writeFile(targetPath string, write func(*os.File) error) error {
 		return err
 	}
 	cleanup = false
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+	if err := syncParentDir(dir); err != nil {
+		return model.NewError(model.CodeStorageError, fmt.Sprintf("published %q, but failed to sync parent directory: %v", targetPath, err)).WithDetails(map[string]any{
+			"published": true,
+			"path":      targetPath,
+		})
 	}
 	return nil
 }

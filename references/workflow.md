@@ -101,6 +101,7 @@ Agent-Facing API (`q`, `m`, `grep`), e.g.:
 
 ```sh
 agentic-board q 'schema(); summary(); frontier(repo=frontend)'
-agentic-board --if-match 5 m 'claim(TASK-003, by="frontend-worker", branch="feat/connect-ui"); note(TASK-003, text="Starting integration")'
+# Pass the revision returned by summary() above (revision 11 after the 11 writes in this walkthrough).
+agentic-board --if-match 11 m 'claim(TASK-003, by="frontend-worker", branch="feat/connect-ui"); note(TASK-003, text="Starting integration")'
 agentic-board grep 'api-contract' --file '*.md' -i
 ```

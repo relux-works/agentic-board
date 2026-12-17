@@ -168,14 +168,26 @@ func TestLocalBoardFullCLIWorkflowAgentAPIAndSanitization(t *testing.T) {
 		t.Fatalf("status atomic: code=%d out=%s err=%s", code, out, errOut)
 	}
 
-	// export FILE atomic write + import oversized (>32 MiB) & duplicate-key refusal
+	// export FILE atomic write (exact JSON without trailing newline) + import oversized & duplicate-key refusal
 	expPath := filepath.Join(dir, "snap.json")
 	code, _, errOut = runCLI(t, dir, env, "", "export", expPath)
 	if code != 0 {
 		t.Fatalf("export file: %d %s", code, errOut)
 	}
-	if _, err := os.Stat(expPath); err != nil {
-		t.Fatalf("exported file missing: %v", err)
+	rawExp, err := os.ReadFile(expPath)
+	if err != nil || len(rawExp) == 0 || rawExp[len(rawExp)-1] == '\n' {
+		t.Fatalf("exported file invalid or appended trailing newline: len=%d err=%v", len(rawExp), err)
+	}
+	code, rawStdout, errOut := runCLI(t, dir, env, "", "export", "-")
+	if code != 0 || len(rawStdout) == 0 || rawStdout[len(rawStdout)-1] == '\n' {
+		t.Fatalf("export - invalid or appended trailing newline: code=%d err=%s", code, errOut)
+	}
+	// Empty --blocked-by= or trailing comma MUST fail with exit 2.
+	for _, badFlag := range []string{"--blocked-by=", "--blocked-by=TASK-001,"} {
+		code, _, _ = runCLI(t, dir, env, "", "add", "task", "BadBlocker", badFlag)
+		if code != 2 {
+			t.Fatalf("add with %s exit = %d, want 2", badFlag, code)
+		}
 	}
 	code, _, errOut = runCLI(t, dir, env, `{"project":"alpha","project":"alpha"}`, "import", "-")
 	if code != 2 {
@@ -226,13 +238,70 @@ func TestDiagnoseUnhealthyExits1AfterPrintingReport(t *testing.T) {
 	}
 }
 
+type showChurnProvider struct {
+	model.DataProvider
+}
+
+func (p *showChurnProvider) Get(context.Context, string) (model.Element, model.Revision, error) {
+	return model.Element{ID: "EPIC-001", Type: model.TypeEpic, Title: "E", Status: model.StatusOpen, Priority: model.PriorityMedium}, 1, nil
+}
+
+func (p *showChurnProvider) List(context.Context, model.ListFilter) ([]model.Element, model.Revision, error) {
+	return []model.Element{{ID: "TASK-001", Type: model.TypeTask, Title: "T", ParentID: "EPIC-001", Status: model.StatusOpen, Priority: model.PriorityMedium}}, 2, nil
+}
+
+func (p *showChurnProvider) Close() error { return nil }
+
+func TestInvalidProjectPreDiscoveryAndShowRevisionChurn(t *testing.T) {
+	// 1. Invalid explicit --project or AGENTIC_BOARD_PROJECT MUST fail exit 2 with ZERO Discover/Open calls.
+	for _, tc := range []struct {
+		args []string
+		env  map[string]string
+	}{
+		{[]string{"--project", "../bad", "info"}, nil},
+		{[]string{"info"}, map[string]string{"AGENTIC_BOARD_PROJECT": "BAD!"}},
+	} {
+		var discoverCalls, openCalls int
+		var out, errOut bytes.Buffer
+		code := cli.Run(context.Background(), tc.args, cli.Options{
+			CWD: t.TempDir(),
+			Env: func(k string) string { return tc.env[k] },
+			Out: &out, Err: &errOut,
+			Discover: func(string) (cli.Discovery, error) {
+				discoverCalls++
+				return cli.Discovery{}, nil
+			},
+			OpenLocal: func(string) (model.DataProvider, error) {
+				openCalls++
+				return nil, nil
+			},
+		})
+		if code != 2 || discoverCalls != 0 || openCalls != 0 {
+			t.Fatalf("invalid project %v/%v: code=%d discover=%d open=%d", tc.args, tc.env, code, discoverCalls, openCalls)
+		}
+	}
+
+	// 2. show on container under continuous revision churn MUST fail with exit 1 instead of printing mixed-revision children.
+	var out, errOut bytes.Buffer
+	code := cli.Run(context.Background(), []string{"--store", "/tmp/x", "show", "EPIC-001"}, cli.Options{
+		CWD:       t.TempDir(),
+		Env:       func(string) string { return "" },
+		Out:       &out,
+		Err:       &errOut,
+		OpenLocal: func(string) (model.DataProvider, error) { return &showChurnProvider{}, nil },
+	})
+	if code != 1 || out.Len() != 0 || !strings.Contains(errOut.String(), "unavailable") {
+		t.Fatalf("show under churn: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+}
+
 func FuzzCLIParse(f *testing.F) {
 	f.Add("--if-match", "rev-1", "list", "--type", "task")
 	f.Add("---bad", "", "update", "TASK-001", "--title=")
 	f.Add("--", "-not-a-flag", "show", "TASK-001", "")
 	f.Fuzz(func(t *testing.T, a, b, c, d, e string) {
 		var out, errOut bytes.Buffer
-		_ = cli.Run(context.Background(), []string{a, b, c, d, e}, cli.Options{
+		code := cli.Run(context.Background(), []string{a, b, c, d, e}, cli.Options{
 			CWD: t.TempDir(),
 			Env: func(string) string { return "" },
 			Out: &out, Err: &errOut,
@@ -240,6 +309,12 @@ func FuzzCLIParse(f *testing.F) {
 				return cli.Discovery{}, model.NewError(model.CodeInvalidRequest, "no board")
 			},
 		})
+		if code < 0 || code > 4 {
+			t.Fatalf("invalid CLI exit code %d for args %q", code, []string{a, b, c, d, e})
+		}
+		if code != 0 && errOut.Len() == 0 && out.Len() == 0 {
+			t.Fatalf("non-zero exit %d produced empty diagnostics for args %q", code, []string{a, b, c, d, e})
+		}
 	})
 }
 

@@ -28,7 +28,7 @@ type mutant struct {
 }
 
 var registry = []mutant{
-	// --- internal/model (6) ---
+	// --- internal/model (8) ---
 	{
 		ID:      "model-allowed-parent-epic",
 		File:    "internal/model/validate.go",
@@ -66,8 +66,8 @@ var registry = []mutant{
 		File:    "internal/model/jsonstrict.go",
 		Package: "./internal/model",
 		Test:    "TestMutKill_Model_StrictJSONCaseFold",
-		Find:    "if key != lower {",
-		Replace: "if false && key != lower {",
+		Find:    "if !isCanonicalStructKey(key) {",
+		Replace: "if false && !isCanonicalStructKey(key) {",
 	},
 	{
 		ID:      "model-exit-code-conflict",
@@ -77,8 +77,24 @@ var registry = []mutant{
 		Find:    "case CodeNotFound, CodeAlreadyExists, CodeAlreadyClaimed, CodeBlocked, CodeDependencyCycle, CodeDependencyConflict, CodeRevisionConflict:\n\t\treturn 4",
 		Replace: "case CodeNotFound, CodeAlreadyExists, CodeAlreadyClaimed, CodeBlocked, CodeDependencyCycle, CodeDependencyConflict, CodeRevisionConflict:\n\t\treturn 1",
 	},
+	{
+		ID:      "model-manifest-schema-version",
+		File:    "internal/model/validate.go",
+		Package: "./internal/model",
+		Test:    "TestMutKill_Model_ManifestSchemaVersion",
+		Find:    "if s.SchemaVersion != SchemaVersion {",
+		Replace: "if false && s.SchemaVersion != SchemaVersion {",
+	},
+	{
+		ID:      "model-manifest-required-collections",
+		File:    "internal/model/validate.go",
+		Package: "./internal/model",
+		Test:    "TestMutKill_Model_ManifestRequiredCollections",
+		Find:    "if s.Counters == nil || s.Elements == nil {",
+		Replace: "if false && (s.Counters == nil || s.Elements == nil) {",
+	},
 
-	// --- internal/domain (8) ---
+	// --- internal/domain (12) ---
 	{
 		ID:      "domain-cycle-rejected",
 		File:    "internal/domain/graph.go",
@@ -104,12 +120,28 @@ var registry = []mutant{
 		Replace: `if false && model.IsTerminal(el.Status) {` + "\n\t\t\t" + `return model.NewError(model.CodeDependencyConflict, "cannot claim a terminal element")`,
 	},
 	{
+		ID:      "domain-claim-ownership",
+		File:    "internal/domain/engine.go",
+		Package: "./internal/domain",
+		Test:    "TestMutKill_Domain_ClaimOwnership",
+		Find:    "if el.Assignee != \"\" && el.Assignee != in.Assignee {",
+		Replace: "if false && el.Assignee != \"\" && el.Assignee != in.Assignee {",
+	},
+	{
 		ID:      "domain-release-terminal",
 		File:    "internal/domain/engine.go",
 		Package: "./internal/domain",
 		Test:    "TestMutKill_Domain_ReleaseTerminalRefused",
 		Find:    `if model.IsTerminal(el.Status) {` + "\n\t\t\t" + `return model.NewError(model.CodeDependencyConflict, "cannot release a terminal element")`,
 		Replace: `if false && model.IsTerminal(el.Status) {` + "\n\t\t\t" + `return model.NewError(model.CodeDependencyConflict, "cannot release a terminal element")`,
+	},
+	{
+		ID:      "domain-release-ownership",
+		File:    "internal/domain/engine.go",
+		Package: "./internal/domain",
+		Test:    "TestMutKill_Domain_ReleaseOwnership",
+		Find:    "if in.Assignee != \"\" && el.Assignee != in.Assignee {",
+		Replace: "if false && in.Assignee != \"\" && el.Assignee != in.Assignee {",
 	},
 	{
 		ID:      "domain-delete-referenced",
@@ -124,8 +156,8 @@ var registry = []mutant{
 		File:    "internal/domain/graph.go",
 		Package: "./internal/domain",
 		Test:    "TestMutKill_Domain_ActivePlanExcludesCancelled",
-		Find:    "if !scope[id] || (opts.Active && model.IsTerminal(el.Status)) {",
-		Replace: "if !scope[id] || (opts.Active && el.Status == model.StatusDone) {",
+		Find:    "if !scope[id] || unschedulable[id] || (opts.Active && model.IsTerminal(el.Status)) {",
+		Replace: "if !scope[id] || unschedulable[id] || (opts.Active && el.Status == model.StatusDone) {",
 	},
 	{
 		ID:      "domain-reopen-done-blocker",
@@ -143,8 +175,24 @@ var registry = []mutant{
 		Find:    "if next.Project != s.Project {",
 		Replace: "if false && next.Project != s.Project {",
 	},
+	{
+		ID:      "domain-snapshot-sha-mismatch",
+		File:    "internal/domain/resources.go",
+		Package: "./internal/domain",
+		Test:    "TestMutKill_Domain_SnapshotSHAMismatch",
+		Find:    "if r.Size != int64(len(data)) || r.SHA256 != digest(data) {",
+		Replace: "if r.Size != int64(len(data)) {",
+	},
+	{
+		ID:      "domain-snapshot-blob-budget",
+		File:    "internal/domain/resources.go",
+		Package: "./internal/domain",
+		Test:    "TestMutKill_Domain_SnapshotBlobBudget",
+		Find:    "totalBlobBytes += int64(len(data))\n\t\t\t\tif totalBlobBytes > model.MaxSnapshotBlobsBytes {",
+		Replace: "totalBlobBytes += int64(len(data))\n\t\t\t\tif false && totalBlobBytes > model.MaxSnapshotBlobsBytes {",
+	},
 
-	// --- internal/localfs (6) ---
+	// --- internal/localfs (11) ---
 	{
 		ID:      "localfs-cas-conflict",
 		File:    "internal/localfs/store.go",
@@ -152,6 +200,14 @@ var registry = []mutant{
 		Test:    "TestMutKill_LocalFS_CASConflict",
 		Find:    "if expected != nil && *expected != base {",
 		Replace: "if false && expected != nil && *expected != base {",
+	},
+	{
+		ID:      "localfs-manifest-size-cap",
+		File:    "internal/localfs/store.go",
+		Package: "./internal/localfs",
+		Test:    "TestMutKill_LocalFS_ManifestSizeCap",
+		Find:    "if len(manifestBytes) > model.MaxJSONBytes {",
+		Replace: "if false && len(manifestBytes) > model.MaxJSONBytes {",
 	},
 	{
 		ID:      "localfs-inroot-symlink",
@@ -166,8 +222,16 @@ var registry = []mutant{
 		File:    "internal/localfs/blobs.go",
 		Package: "./internal/localfs",
 		Test:    "TestMutKill_LocalFS_ReusedBlobDirSync",
-		Find:    "\tif err := d.emit(\"blobs_dir_sync\"); err != nil {\n\t\treturn model.WrapError(model.CodeStorageError, \"sync blobs directory\", err)\n\t}",
-		Replace: "\tif len(staged) > 0 {\n\t\tif err := d.emit(\"blobs_dir_sync\"); err != nil {\n\t\t\treturn model.WrapError(model.CodeStorageError, \"sync blobs directory\", err)\n\t\t}\n\t}",
+		Find:    "\tif err := d.syncDir(\"blobs\", blobs); err != nil {\n\t\treturn model.WrapError(model.CodeStorageError, \"sync blobs directory\", err)\n\t}",
+		Replace: "\tif len(staged) > 0 {\n\t\tif err := d.syncDir(\"blobs\", blobs); err != nil {\n\t\t\treturn model.WrapError(model.CodeStorageError, \"sync blobs directory\", err)\n\t\t}\n\t}",
+	},
+	{
+		ID:      "localfs-commit-root-sync-barrier",
+		File:    "internal/localfs/store.go",
+		Package: "./internal/localfs",
+		Test:    "TestMutKill_LocalFS_CommitRootSyncBarrier",
+		Find:    `if err := b.syncDir("commit_root", b.root); err != nil {`,
+		Replace: `if err := b.syncDir("commit_root", b.root); false && err != nil {`,
 	},
 	{
 		ID:      "localfs-completeness-skips-gc",
@@ -178,12 +242,36 @@ var registry = []mutant{
 		Replace: "verifiedRefs, blobEntries, err := b.verifyCompleteness(&s)\n\t\t_ = err\n\t\tif false {",
 	},
 	{
+		ID:      "localfs-gc-canonical-case",
+		File:    "internal/localfs/blobs.go",
+		Package: "./internal/localfs",
+		Test:    "TestMutKill_LocalFS_GCCanonicalCase",
+		Find:    "if !entrySet[sha] {",
+		Replace: "if false && !entrySet[sha] {",
+	},
+	{
+		ID:      "localfs-recovery-blobs-sync-barrier",
+		File:    "internal/localfs/store.go",
+		Package: "./internal/localfs",
+		Test:    "TestMutKill_LocalFS_RecoveryBlobsSyncBarrier",
+		Find:    `syncErr := b.syncDir("recovery_blobs", blobs)`,
+		Replace: `var syncErr error`,
+	},
+	{
 		ID:      "localfs-recovery-sync-barrier",
 		File:    "internal/localfs/store.go",
 		Package: "./internal/localfs",
 		Test:    "TestMutKill_LocalFS_RecoveryDirSyncBarrier",
-		Find:    `if err := b.emit("recovery_root_dir_sync"); err != nil {`,
-		Replace: `if err := b.emit("recovery_root_dir_sync"); false && err != nil {`,
+		Find:    `if err := b.syncDir("recovery_root", b.root); err != nil {`,
+		Replace: `if err := b.syncDir("recovery_root", b.root); false && err != nil {`,
+	},
+	{
+		ID:      "localfs-expected-project-load",
+		File:    "internal/localfs/store.go",
+		Package: "./internal/localfs",
+		Test:    "TestMutKill_LocalFS_ExpectedProjectLoad",
+		Find:    `if b.expectedProject != "" && s.Project != b.expectedProject {`,
+		Replace: `if false && b.expectedProject != "" && s.Project != b.expectedProject {`,
 	},
 	{
 		ID:      "localfs-discover-remote",
@@ -194,14 +282,30 @@ var registry = []mutant{
 		Replace: "if false && isRemoteStore(path) {\n\t\treturn path\n\t}",
 	},
 
-	// --- internal/remote (6) ---
+	// --- internal/remote (8) ---
 	{
 		ID:      "remote-auth-gate",
 		File:    "internal/remote/server.go",
 		Package: "./internal/remote",
 		Test:    "TestMutKill_Remote_AuthConstantTime",
-		Find:    "if s.hasToken && !s.isPublicHealthOrVersion(r) {",
-		Replace: "if false && s.hasToken && !s.isPublicHealthOrVersion(r) {",
+		Find:    "if !bearer || subtle.ConstantTimeCompare(gotHash[:], s.tokenHash[:]) != 1 {",
+		Replace: "if !bearer && subtle.ConstantTimeCompare(gotHash[:], s.tokenHash[:]) != 1 {",
+	},
+	{
+		ID:      "remote-auth-health-method",
+		File:    "internal/remote/server.go",
+		Package: "./internal/remote",
+		Test:    "TestMutKill_Remote_AuthHealthMethod",
+		Find:    "func (s *Server) isPublicHealthOrVersion(r *http.Request) bool {\n\tif r.Method != http.MethodGet {\n\t\treturn false\n\t}",
+		Replace: "func (s *Server) isPublicHealthOrVersion(r *http.Request) bool {\n\tif false && r.Method != http.MethodGet {\n\t\treturn false\n\t}",
+	},
+	{
+		ID:      "remote-info-target-sanitize",
+		File:    "internal/remote/server.go",
+		Package: "./internal/remote",
+		Test:    "TestMutKill_Remote_InfoTargetSanitize",
+		Find:    "info.Mode = \"remote\"\n\t\t\tinfo.Target = \"\"",
+		Replace: "info.Mode = \"remote\"",
 	},
 	{
 		ID:      "remote-nonloopback-token",
@@ -266,11 +370,11 @@ var registry = []mutant{
 		File:    "cmd/agentic-board-server/main.go",
 		Package: "./cmd/agentic-board-server",
 		Test:    "TestMutKill_ServerCLI_ProjectIdentityMismatch",
-		Find:    "if errors.Is(err, model.ErrInvalidRequest) {",
-		Replace: "if false && errors.Is(err, model.ErrInvalidRequest) {",
+		Find:    "s, err = localfs.OpenInRoot(ctx, p.dataRoot, p.absData, projectID, projectID, model.CodeStorageError)",
+		Replace: "s, err = localfs.OpenInRoot(ctx, p.dataRoot, p.absData, projectID, \"\", model.CodeStorageError)",
 	},
 
-	// --- internal/agentapi (8) ---
+	// --- internal/agentapi (9) ---
 	{
 		ID:      "agentapi-q-readonly",
 		File:    "internal/agentapi/engine.go",
@@ -302,6 +406,14 @@ var registry = []mutant{
 		Test:    "TestMutKill_AgentAPI_ReservedDryRunAndDupKeys",
 		Find:    `if a.Key == "dry_run" {`,
 		Replace: `if false && a.Key == "dry_run" {`,
+	},
+	{
+		ID:      "agentapi-dup-key-refusal",
+		File:    "internal/agentapi/engine.go",
+		Package: "./internal/agentapi",
+		Test:    "TestMutKill_AgentAPI_DupKeyRefusal",
+		Find:    "if seen[a.Key] {",
+		Replace: "if false && seen[a.Key] {",
 	},
 	{
 		ID:      "agentapi-batch-cas-advance",
@@ -387,8 +499,9 @@ func main() {
 }
 
 func run() error {
-	if len(registry) < 24 {
-		return fmt.Errorf("mutant registry has %d entries; minimum required is 24", len(registry))
+	const minRequiredMutants = 50
+	if len(registry) < minRequiredMutants {
+		return fmt.Errorf("mutant registry has %d entries; minimum required is %d", len(registry), minRequiredMutants)
 	}
 	seenIDs := make(map[string]bool, len(registry))
 	for _, m := range registry {
@@ -433,7 +546,7 @@ func run() error {
 	}
 	defer os.RemoveAll(baseDir)
 
-	fmt.Printf("mutgate: running clean baseline tests for %d mutants...\n", len(registry))
+	fmt.Printf("mutgate: running clean baseline tests for %d mutants (isolated workspace per mutant)...\n", len(registry))
 	if out, err := runGo(baseDir, 120*time.Second, "test", "-mod=readonly", "-count=1", "./..."); err != nil {
 		return fmt.Errorf("clean baseline suite failed: %w\n%s", err, out)
 	}
@@ -455,7 +568,7 @@ func run() error {
 		}
 	}
 
-	// Execute mutants across bounded worker pool (each worker gets its own 0700 isolated copy).
+	// Execute each mutant inside its OWN fresh 0700 isolated temp workspace (zero workspace reuse).
 	workers := runtime.NumCPU()
 	if workers > 6 {
 		workers = 6
@@ -477,24 +590,15 @@ func run() error {
 
 	results := make(chan outcome, len(registry))
 	var wg sync.WaitGroup
-	for i := range workers {
+	for range workers {
 		wg.Add(1)
-		go func(workerID int) {
+		go func() {
 			defer wg.Done()
-			workDir, copyErr := copyModuleToTemp(modRoot, fmt.Sprintf("ab-mutgate-w%d-*", workerID))
-			if copyErr != nil {
-				for m := range jobs {
-					results <- outcome{m: m, killed: false, reason: "copy workspace: " + copyErr.Error()}
-				}
-				return
-			}
-			defer os.RemoveAll(workDir)
-
 			for m := range jobs {
-				killed, reason := evalMutant(workDir, m)
+				killed, reason := evalMutant(modRoot, m)
 				results <- outcome{m: m, killed: killed, reason: reason}
 			}
-		}(i)
+		}()
 	}
 	wg.Wait()
 	close(results)
@@ -520,7 +624,13 @@ func run() error {
 	return nil
 }
 
-func evalMutant(workDir string, m mutant) (bool, string) {
+func evalMutant(modRoot string, m mutant) (bool, string) {
+	workDir, copyErr := copyModuleToTemp(modRoot, "ab-mut-"+m.ID+"-*")
+	if copyErr != nil {
+		return false, "copy isolated workspace: " + copyErr.Error()
+	}
+	defer os.RemoveAll(workDir)
+
 	targetPath := filepath.Join(workDir, m.File)
 	origBytes, err := os.ReadFile(targetPath)
 	if err != nil {
@@ -534,7 +644,6 @@ func evalMutant(workDir string, m mutant) (bool, string) {
 	if err := os.WriteFile(targetPath, []byte(mutated), 0600); err != nil {
 		return false, "write mutant: " + err.Error()
 	}
-	defer func() { _ = os.WriteFile(targetPath, origBytes, 0600) }()
 
 	// 1. Mutant MUST compile cleanly (no vacuous syntax/build errors counted as kills!).
 	if compileOut, err := runGo(workDir, 45*time.Second, "test", "-mod=readonly", "-c", "-o", os.DevNull, m.Package); err != nil {

@@ -102,8 +102,15 @@ func (s *commandRun) run(ctx context.Context) (err error) {
 	if p := s.global.valuePtr("store"); p != nil && strings.TrimSpace(*p) == "" {
 		return invalid("--store must not be empty")
 	}
-	if p := s.global.valuePtr("project"); p != nil && strings.TrimSpace(*p) == "" {
-		return invalid("--project must not be empty")
+	if p := s.global.valuePtr("project"); p != nil {
+		if strings.TrimSpace(*p) == "" {
+			return invalid("--project must not be empty")
+		}
+		if !model.ValidProjectID(*p) {
+			return invalid("invalid project ID %q", *p)
+		}
+	} else if envProj := s.Env("AGENTIC_BOARD_PROJECT"); envProj != "" && !model.ValidProjectID(envProj) {
+		return invalid("invalid project ID %q", envProj)
 	}
 	if raw := s.global.valuePtr("if-match"); raw != nil {
 		rev, parseErr := parseIfMatchFlag(*raw)

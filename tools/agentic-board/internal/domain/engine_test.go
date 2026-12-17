@@ -185,8 +185,10 @@ func TestHierarchyEdgesAndPatches(t *testing.T) {
 	code(t, err, model.ErrDependencyCycle)
 	_, _, err = e.Link(ctx, task.ID, task.ID, nil)
 	code(t, err, model.ErrDependencyCycle)
-	_, _, err = e.Link(ctx, task.ID, "absent", nil)
+	_, _, err = e.Link(ctx, task.ID, "TASK-404", nil)
 	code(t, err, model.ErrNotFound)
+	_, _, err = e.Link(ctx, task.ID, "absent", nil)
+	code(t, err, model.ErrInvalidRequest)
 	_, _, err = e.Link(ctx, task.ID, "", nil)
 	code(t, err, model.ErrInvalidRequest)
 	for _, status := range []string{"in_progress", "review", "done"} {
@@ -563,6 +565,100 @@ func TestSnapshotTotalBlobBudgetAndSerializedCap(t *testing.T) {
 	code(t, err, model.ErrPayloadTooLarge)
 }
 
+func TestDamagedHierarchyLinkScopedPlanAndCombinedPatchRegressions(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. Damaged hierarchy (missing parent + cyclic parent chain) must NEVER panic or loop in Link!
+	e, m := fixture()
+	t1 := create(t, e, "task", "")
+	t2 := create(t, e, "task", "")
+	m.state.Elements[0].ParentID = "EPIC-999" // dangling parent
+	if _, _, err := e.Link(ctx, t1.ID, t2.ID, nil); !errors.Is(err, model.ErrInvalidParent) {
+		t.Fatalf("Link with missing parent = %v, want ErrInvalidParent", err)
+	}
+	// Cyclic parent chain (TASK-001 -> TASK-002 -> TASK-001)
+	m.state.Elements[0].ParentID = t2.ID
+	m.state.Elements[1].ParentID = t1.ID
+	if _, _, err := e.Link(ctx, t1.ID, t2.ID, nil); !errors.Is(err, model.ErrInvalidParent) {
+		t.Fatalf("Link with cyclic parents = %v, want ErrInvalidParent", err)
+	}
+
+	// 2. Scoped Plan MUST exclude cross-boundary SCC members & their dependents from phases and critical path!
+	e2, m2 := fixture()
+	ep := create(t, e2, "epic", "")
+	inScopeA := create(t, e2, "task", ep.ID)
+	inScopeDep := create(t, e2, "task", ep.ID, inScopeA.ID)
+	inScopeClean := create(t, e2, "task", ep.ID)
+	outScopeB := create(t, e2, "task", "")
+	// Seed cross-boundary cycle: inScopeA <-> outScopeB
+	for i := range m2.state.Elements {
+		if m2.state.Elements[i].ID == inScopeA.ID {
+			m2.state.Elements[i].BlockedBy = []string{outScopeB.ID}
+		}
+		if m2.state.Elements[i].ID == outScopeB.ID {
+			m2.state.Elements[i].BlockedBy = []string{inScopeA.ID}
+		}
+	}
+	plan, _, err := e2.Plan(ctx, model.PlanOptions{ScopeID: ep.ID})
+	clean(t, err)
+	if plan.Usable || len(plan.Cycles) == 0 {
+		t.Fatalf("expected unusable plan with cross-boundary cycle: %+v", plan)
+	}
+	for _, ph := range plan.Phases {
+		for _, el := range ph.Elements {
+			if el.ID == inScopeA.ID || el.ID == inScopeDep.ID {
+				t.Fatalf("scoped plan scheduled cycle participant or dependent %s: %+v", el.ID, plan)
+			}
+		}
+	}
+	if slices.Contains(plan.CriticalPath, inScopeA.ID) || slices.Contains(plan.CriticalPath, inScopeDep.ID) {
+		t.Fatalf("scoped critical path included unschedulable node: %+v", plan.CriticalPath)
+	}
+	if !slices.Contains(plan.CriticalPath, inScopeClean.ID) {
+		t.Fatalf("scoped plan dropped clean schedulable node %s: %+v", inScopeClean.ID, plan)
+	}
+
+	// 3. Combined patch (reopen done blocker + valid parent change) returns ErrDependencyConflict with blocking_ids!
+	e3, _ := fixture()
+	ep2 := create(t, e3, "epic", "")
+	b1 := create(t, e3, "task", "")
+	b2 := create(t, e3, "task", "", b1.ID)
+	_, _, err = e3.Update(ctx, b1.ID, model.UpdatePatch{Status: ptr("done")}, nil)
+	clean(t, err)
+	_, _, err = e3.Update(ctx, b2.ID, model.UpdatePatch{Status: ptr("done")}, nil)
+	clean(t, err)
+	_, _, err = e3.Update(ctx, b1.ID, model.UpdatePatch{Status: ptr("open"), ParentID: ptr(ep2.ID)}, nil)
+	me := code(t, err, model.ErrDependencyConflict)
+	if deps, ok := me.Details["blocking_ids"].([]string); !ok || !slices.Equal(deps, []string{b2.ID}) {
+		t.Fatalf("combined patch details = %+v, want blocking_ids=[%s]", me.Details, b2.ID)
+	}
+
+	// 4. Malformed element IDs fail with ErrInvalidRequest (not ErrNotFound).
+	_, _, err = e3.Get(ctx, "TASK-000")
+	code(t, err, model.ErrInvalidRequest)
+	_, err = e3.Delete(ctx, "NOT-AN-ID", nil)
+	code(t, err, model.ErrInvalidRequest)
+
+	// 5. ValidateSnapshot rejects lowercase IDs AND normalizes note timestamps to UTC.
+	snap, err := e3.Export(ctx)
+	clean(t, err)
+	badLower := snap
+	badLower.Elements = slices.Clone(snap.Elements)
+	badLower.Elements[0].ID = strings.ToLower(badLower.Elements[0].ID)
+	if _, _, err := ValidateSnapshot(badLower); !errors.Is(err, model.ErrInvalidRequest) {
+		t.Fatalf("lowercase snapshot ID accepted: %v", err)
+	}
+	tz := time.FixedZone("UTC+3", 3*3600)
+	withNote := snap
+	withNote.Elements = slices.Clone(snap.Elements)
+	withNote.Elements[0].Notes = []model.Note{{ID: "N-1", Author: "lead", Text: "tz test", CreatedAt: time.Date(2026, 12, 1, 15, 0, 0, 0, tz)}}
+	st, _, err := ValidateSnapshot(withNote)
+	clean(t, err)
+	if st.Elements[0].Notes[0].CreatedAt.Location() != time.UTC || st.Elements[0].Notes[0].CreatedAt.Hour() != 12 {
+		t.Fatalf("note timestamp not normalized to UTC: %v", st.Elements[0].Notes[0].CreatedAt)
+	}
+}
+
 // Dedicated single-purpose mutation kill tests with unique MUTATION_KILL markers.
 
 func TestMutKill_Domain_CycleRejected(t *testing.T) {
@@ -593,6 +689,16 @@ func TestMutKill_Domain_ClaimTerminalRefused(t *testing.T) {
 	}
 }
 
+func TestMutKill_Domain_ClaimOwnership(t *testing.T) {
+	e, _ := fixture()
+	a := create(t, e, "task", "")
+	_, _, err := e.Claim(t.Context(), a.ID, model.ClaimInput{Assignee: "w1"}, nil)
+	clean(t, err)
+	if _, _, err := e.Claim(t.Context(), a.ID, model.ClaimInput{Assignee: "w2"}, nil); !errors.Is(err, model.ErrAlreadyClaimed) {
+		t.Fatalf("MUTATION_KILL:domain-claim-ownership expected ErrAlreadyClaimed, got %v", err)
+	}
+}
+
 func TestMutKill_Domain_ReleaseTerminalRefused(t *testing.T) {
 	e, _ := fixture()
 	a := create(t, e, "task", "")
@@ -600,6 +706,16 @@ func TestMutKill_Domain_ReleaseTerminalRefused(t *testing.T) {
 	clean(t, err)
 	if _, _, err := e.Release(t.Context(), a.ID, model.ReleaseInput{}, nil); !errors.Is(err, model.ErrDependencyConflict) {
 		t.Fatalf("MUTATION_KILL:domain-release-terminal expected ErrDependencyConflict, got %v", err)
+	}
+}
+
+func TestMutKill_Domain_ReleaseOwnership(t *testing.T) {
+	e, _ := fixture()
+	a := create(t, e, "task", "")
+	_, _, err := e.Claim(t.Context(), a.ID, model.ClaimInput{Assignee: "w1"}, nil)
+	clean(t, err)
+	if _, _, err := e.Release(t.Context(), a.ID, model.ReleaseInput{Assignee: "w2"}, nil); !errors.Is(err, model.ErrAlreadyClaimed) {
+		t.Fatalf("MUTATION_KILL:domain-release-ownership expected ErrAlreadyClaimed, got %v", err)
 	}
 }
 
@@ -644,6 +760,40 @@ func TestMutKill_Domain_ImportProjectMismatch(t *testing.T) {
 	snap.Project = "other"
 	if _, err := e.Import(t.Context(), snap, nil); !errors.Is(err, model.ErrInvalidRequest) {
 		t.Fatalf("MUTATION_KILL:domain-import-project-mismatch expected ErrInvalidRequest, got %v", err)
+	}
+}
+
+func TestMutKill_Domain_SnapshotSHAMismatch(t *testing.T) {
+	payload := []byte("same-length-bytes")
+	wrongSHA := digest([]byte("diff-length-bytes"))
+	snap := model.Snapshot{
+		Project: "fixture", SchemaVersion: model.SchemaVersion,
+		Counters: map[string]uint64{"task": 1},
+		Elements: []model.Element{{
+			ID: "TASK-001", Type: "task", Title: "a", Status: "open", Priority: "medium",
+			Resources: []model.Resource{{Name: "f.txt", Kind: "file", SHA256: wrongSHA, Size: int64(len(payload))}},
+		}},
+		Blobs: map[string][]byte{"TASK-001/f.txt": payload},
+	}
+	if _, _, err := ValidateSnapshot(snap); !errors.Is(err, model.ErrInvalidResource) {
+		t.Fatalf("MUTATION_KILL:domain-snapshot-sha-mismatch accepted same-size wrong-SHA blob: %v", err)
+	}
+}
+
+func TestMutKill_Domain_SnapshotBlobBudget(t *testing.T) {
+	chunk11 := bytes.Repeat([]byte("a"), 11<<20)
+	sha11 := digest(chunk11)
+	snap := model.Snapshot{
+		Project: "fixture", SchemaVersion: model.SchemaVersion,
+		Counters: map[string]uint64{"task": 2},
+		Elements: []model.Element{
+			{ID: "TASK-001", Type: "task", Title: "a", Status: "open", Priority: "medium", Resources: []model.Resource{{Name: "a", Kind: "file", SHA256: sha11, Size: int64(len(chunk11))}}},
+			{ID: "TASK-002", Type: "task", Title: "b", Status: "open", Priority: "medium", Resources: []model.Resource{{Name: "b", Kind: "file", SHA256: sha11, Size: int64(len(chunk11))}}},
+		},
+		Blobs: map[string][]byte{"TASK-001/a": chunk11, "TASK-002/b": chunk11},
+	}
+	if _, _, err := ValidateSnapshot(snap); !errors.Is(err, model.ErrPayloadTooLarge) {
+		t.Fatalf("MUTATION_KILL:domain-snapshot-blob-budget accepted >20MiB logical blob budget: %v", err)
 	}
 }
 

@@ -39,6 +39,24 @@ func (f flagValues) csv(name string) []string {
 	return out
 }
 
+func (f flagValues) csvStrict(name string) ([]string, error) {
+	values, ok := f[name]
+	if !ok {
+		return nil, nil
+	}
+	var out []string
+	for _, value := range values {
+		for part := range strings.SplitSeq(value, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				return nil, invalid("--%s contains an empty entry", name)
+			}
+			out = append(out, part)
+		}
+	}
+	return out, nil
+}
+
 type commandSpec struct {
 	usage  string
 	values string

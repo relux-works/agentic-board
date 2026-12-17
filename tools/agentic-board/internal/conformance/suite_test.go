@@ -135,8 +135,11 @@ type traceResult struct {
 	total        int
 	revisions    []model.Revision
 	errCodes     []string
+	cycleCount   int
 	casExpected  uint64
 	casActual    uint64
+	updatedTitle string
+	updatedPrio  string
 	planPhases   int
 	critPath     []string
 	frontierIDs  []string
@@ -206,6 +209,11 @@ func run22MethodTrace(t *testing.T, p model.DataProvider) traceResult {
 	}
 	me, _ := model.AsError(err)
 	tr.errCodes = append(tr.errCodes, me.Code)
+	cycles, ok := me.Details["cycles"].([]model.Cycle)
+	if !ok || len(cycles) == 0 {
+		t.Fatalf("cycle details not typed []model.Cycle: %#v", me.Details)
+	}
+	tr.cycleCount = len(cycles)
 
 	stale := rev + 5
 	_, errRev, err = p.Update(ctx, t1.ID, model.UpdatePatch{Repo: ptrStr("backend")}, &stale)
@@ -216,6 +224,18 @@ func run22MethodTrace(t *testing.T, p model.DataProvider) traceResult {
 	tr.errCodes = append(tr.errCodes, me.Code)
 	tr.casExpected = me.Details["expected"].(uint64)
 	tr.casActual = me.Details["actual"].(uint64)
+
+	// Successful Update with CAS + verified updated fields.
+	updT1, rev, err := p.Update(ctx, t1.ID, model.UpdatePatch{
+		Title:    ptrStr("Build API v2"),
+		Priority: ptrStr(model.PriorityHigh),
+	}, &rev)
+	if err != nil || updT1.Title != "Build API v2" || updT1.Priority != model.PriorityHigh {
+		t.Fatalf("successful Update = %+v rev=%d err=%v", updT1, rev, err)
+	}
+	tr.revisions = append(tr.revisions, rev)
+	tr.updatedTitle = updT1.Title
+	tr.updatedPrio = updT1.Priority
 
 	// 5. Blocked claim refusal
 	_, _, err = p.Claim(ctx, t2.ID, model.ClaimInput{Assignee: "w1"}, nil)
@@ -438,25 +458,48 @@ func seedIdenticalSnapshot(t *testing.T, p model.DataProvider) model.Revision {
 }
 
 type agentParitySnapshot struct {
-	schemaJSON   string
-	guideAllJSON string
-	guideOneJSON string
-	guideMissErr int
-	listCompact  string
-	listJSON     string
-	repoExact    string
-	batchRead    string
-	grepCompact  string
-	grepJSON     string
-	qMutRefuse   int
-	mReadRefuse  int
-	delNoConfirm int
-	failStopOut  string
-	failStopExit int
-	enumHintOut  string
-	enumHintExit int
-	dryRunOut    string
-	finalRev     model.Revision
+	schemaJSON        string
+	guideAllJSON      string
+	guideOneJSON      string
+	guideMissErr      int
+	listCompact       string
+	listJSON          string
+	repoExact         string
+	summaryJSON       string
+	batchRead         string
+	grepCompact       string
+	grepJSON          string
+	qMutRefuse        int
+	mReadRefuse       int
+	delNoConfirm      int
+	failStopOut       string
+	failStopExit      int
+	interleaveOut     string
+	interleaveExit    int
+	enumHintOut       string
+	enumHintExit      int
+	dryRunOut         string
+	chainedIDs        []string
+	confirmedDestrOut string
+	finalRev          model.Revision
+}
+
+// interleaveAfterFirstCreate performs one external concurrent board write
+// immediately after the first Create succeeds so a 3-statement --if-match batch
+// hits revision_conflict on statement 2 and marks statement 3 SKIPPED identically
+// across localfs, remote HTTP, and remote Unix backends.
+type interleaveAfterFirstCreate struct {
+	model.DataProvider
+	fired bool
+}
+
+func (p *interleaveAfterFirstCreate) Create(ctx context.Context, in model.CreateInput, expected *model.Revision) (model.Element, model.Revision, error) {
+	el, rev, err := p.DataProvider.Create(ctx, in, expected)
+	if err == nil && !p.fired {
+		p.fired = true
+		_, _, _ = p.DataProvider.AddNote(ctx, "TASK-001", "peer", "concurrent external write", nil)
+	}
+	return el, rev, err
 }
 
 func runAgentFacingAPITrace(t *testing.T, p model.DataProvider) agentParitySnapshot {
@@ -507,6 +550,12 @@ func runAgentFacingAPITrace(t *testing.T, p model.DataProvider) agentParitySnaps
 		t.Fatalf("exact repo case-sensitivity violated: err=%v out=%s", err, b)
 	}
 	out.repoExact = string(b)
+
+	b, err = eng.Query(ctx, `summary()`, agentquery.HumanReadable)
+	if err != nil || strings.Contains(string(b), `"mode"`) || !strings.Contains(string(b), `"frontier_count"`) {
+		t.Fatalf("summary(): err=%v out=%s", err, b)
+	}
+	out.summaryJSON = string(b)
 
 	b, err = eng.Query(ctx, `distinct(status); count(type=task); frontier(); plan(active=true); diagnose(); resources(TASK-001)`, agentquery.HumanReadable)
 	if err != nil || !strings.Contains(string(b), "spec.md") || !strings.Contains(string(b), `"healthy":true`) {
@@ -560,20 +609,65 @@ func runAgentFacingAPITrace(t *testing.T, p model.DataProvider) agentParitySnaps
 	}
 	out.dryRunOut = string(b)
 
-	// Chained CAS batch create + confirmed destructive delete & remove_resource
-	if _, err := eng.Mutate(ctx, `create(type=task, title="A;B"); create(type=task, title="C")`, agentapi.MutateOptions{Expected: &rev}); err != nil {
-		t.Fatalf("chained CAS create: %v", err)
+	// Chained CAS batch create + verified created IDs/revisions + confirmed destructive delete & remove_resource outputs
+	createOut, err := eng.Mutate(ctx, `create(type=task, title="A;B"); create(type=task, title="C")`, agentapi.MutateOptions{Mode: agentquery.HumanReadable, Expected: &rev})
+	if err != nil {
+		t.Fatalf("chained CAS create: %v out=%s", err, createOut)
 	}
-	if _, err := eng.Mutate(ctx, `delete(TASK-002); remove_resource(TASK-001, name="spec.md")`, agentapi.MutateOptions{Confirm: true}); err != nil {
-		t.Fatalf("confirmed destructive: %v", err)
+	var createOutcomes []struct {
+		Ok     bool `json:"ok"`
+		Result struct {
+			Element struct {
+				ID    string `json:"id"`
+				Title string `json:"title"`
+			} `json:"element"`
+			Revision model.Revision `json:"revision"`
+		} `json:"result"`
 	}
+	if err := json.Unmarshal(createOut, &createOutcomes); err != nil || len(createOutcomes) != 2 || !createOutcomes[0].Ok || !createOutcomes[1].Ok {
+		t.Fatalf("unexpected chained create output: %s", createOut)
+	}
+	out.chainedIDs = []string{createOutcomes[0].Result.Element.ID, createOutcomes[1].Result.Element.ID}
+
+	// Interleaved concurrent external write mid-batch -> stmt 1 ok, stmt 2 revision_conflict (exit 4), stmt 3 SKIPPED!
+	curInfo, err := p.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interleaveRev := curInfo.Revision
+	interleaveEng := agentapi.New(&interleaveAfterFirstCreate{DataProvider: p})
+	ib, ierr := interleaveEng.Mutate(ctx, `create(type=task, title="BeforeRace"); create(type=task, title="HitsRace"); create(type=task, title="AfterRace")`, agentapi.MutateOptions{
+		Mode:     agentquery.HumanReadable,
+		Expected: &interleaveRev,
+	})
+	out.interleaveExit = model.ExitCode(ierr)
+	if !errors.Is(ierr, model.ErrRevisionConflict) || out.interleaveExit != 4 {
+		t.Fatalf("interleaved CAS batch err=%v exit=%d out=%s, want ErrRevisionConflict exit 4", ierr, out.interleaveExit, ib)
+	}
+	var interOutcomes []agentapi.MutationOutcome
+	if err := json.Unmarshal(ib, &interOutcomes); err != nil || len(interOutcomes) != 3 ||
+		!interOutcomes[0].Ok || interOutcomes[1].Ok || interOutcomes[2].Ok ||
+		len(interOutcomes[1].Errors) == 0 || interOutcomes[1].Errors[0].Code != model.CodeRevisionConflict ||
+		len(interOutcomes[2].Errors) == 0 || interOutcomes[2].Errors[0].Code != "SKIPPED" {
+		t.Fatalf("unexpected interleaved CAS outcomes: %s", ib)
+	}
+	// Strip wall-clock timestamps from stmt 0 result when comparing across backends.
+	interOutcomes[0].Result = "ok"
+	normInter, _ := json.Marshal(interOutcomes)
+	out.interleaveOut = string(normInter)
+
+	destrOut, err := eng.Mutate(ctx, `delete(TASK-002); remove_resource(TASK-001, name="spec.md")`, agentapi.MutateOptions{Mode: agentquery.HumanReadable, Confirm: true})
+	if err != nil {
+		t.Fatalf("confirmed destructive: %v out=%s", err, destrOut)
+	}
+	out.confirmedDestrOut = string(destrOut)
 	info, err := p.Info(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	out.finalRev = info.Revision
-	if out.finalRev != rev+4 {
-		t.Fatalf("finalRev = %d, want %d", out.finalRev, rev+4)
+	if out.finalRev != rev+6 {
+		t.Fatalf("finalRev = %d, want %d", out.finalRev, rev+6)
 	}
 	return out
 }
@@ -611,64 +705,83 @@ func TestPackagingManifestSchema9AndDependencyHygiene(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read agent-skill.json: %v", err)
 	}
+	type cmdDef struct {
+		Type      string `json:"type"`
+		Driver    string `json:"driver"`
+		SourceDir string `json:"source_dir"`
+	}
 	var manifest struct {
-		SchemaVersion int    `json:"schema_version"`
-		Name          string `json:"name"`
+		SchemaVersion int      `json:"schema_version"`
+		Name          string   `json:"name"`
+		Version       string   `json:"version"`
+		RuntimeRoots  []string `json:"runtime_roots"`
 		BuildRoots    []string `json:"build_roots"`
 		Files         struct {
 			Include []string `json:"include"`
 			Exclude []string `json:"exclude"`
 		} `json:"files"`
 		Capabilities struct {
-			EnvRead []string `json:"env_read"`
+			Network    []string `json:"network"`
+			Filesystem string   `json:"filesystem"`
+			Exec       []string `json:"exec"`
+			EnvRead    []string `json:"env_read"`
 		} `json:"capabilities"`
-		Commands map[string]struct {
-			Type      string `json:"type"`
-			Driver    string `json:"driver"`
-			SourceDir string `json:"source_dir"`
-		} `json:"commands"`
+		Commands     map[string]cmdDef `json:"commands"`
+		Dependencies map[string]any    `json:"dependencies"`
 	}
 	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
 		t.Fatalf("parse agent-skill.json: %v", err)
 	}
-	if manifest.SchemaVersion != 9 || manifest.Name != "agentic-board" {
-		t.Fatalf("manifest schema=%d name=%q, want 9 / agentic-board", manifest.SchemaVersion, manifest.Name)
+	if manifest.SchemaVersion != 9 || manifest.Name != "agentic-board" || manifest.Version != "0.2.0" {
+		t.Fatalf("manifest header schema=%d name=%q version=%q, want 9 / agentic-board / 0.2.0", manifest.SchemaVersion, manifest.Name, manifest.Version)
 	}
-	if !reflect.DeepEqual(manifest.BuildRoots, []string{"tools/agentic-board"}) {
-		t.Fatalf("build_roots = %v, want [tools/agentic-board]", manifest.BuildRoots)
+	if len(manifest.RuntimeRoots) != 0 || !reflect.DeepEqual(manifest.BuildRoots, []string{"tools/agentic-board"}) {
+		t.Fatalf("roots runtime=%v build=%v", manifest.RuntimeRoots, manifest.BuildRoots)
 	}
-	if manifest.Commands["agentic-board"].Driver != "go-v1" || manifest.Commands["agentic-board-server"].Driver != "go-v1" || len(manifest.Commands) != 2 {
-		t.Fatalf("unexpected commands: %+v", manifest.Commands)
+	wantInclude := []string{"SKILL.md", "agent-skill.json", "references/**", "tools/agentic-board/**"}
+	wantExclude := []string{"**/*_test.go", "tools/agentic-board/cmd/mutgate/**"}
+	if !reflect.DeepEqual(manifest.Files.Include, wantInclude) || !reflect.DeepEqual(manifest.Files.Exclude, wantExclude) {
+		t.Fatalf("files include=%v exclude=%v", manifest.Files.Include, manifest.Files.Exclude)
 	}
-	hasMutgateExclude := false
-	for _, ex := range manifest.Files.Exclude {
-		if ex == "tools/agentic-board/cmd/mutgate/**" {
-			hasMutgateExclude = true
-		}
+	wantEnvRead := []string{
+		"AGENTIC_BOARD_STORE", "AGENTIC_BOARD_PROJECT", "AGENTIC_BOARD_TOKEN", "AGENTIC_BOARD_AUTHOR",
+		"AGENTIC_BOARD_DATA_DIR", "AGENTIC_BOARD_LISTEN", "AGENTIC_BOARD_UNIX_SOCKET", "USER",
 	}
-	if !hasMutgateExclude {
-		t.Fatalf("agent-skill.json missing mutgate exclusion: %v", manifest.Files.Exclude)
+	if !reflect.DeepEqual(manifest.Capabilities.Network, []string{"127.0.0.1", "localhost"}) ||
+		manifest.Capabilities.Filesystem != "repo" ||
+		!reflect.DeepEqual(manifest.Capabilities.Exec, []string{"git"}) ||
+		!reflect.DeepEqual(manifest.Capabilities.EnvRead, wantEnvRead) {
+		t.Fatalf("unexpected capabilities: %+v", manifest.Capabilities)
 	}
-	if len(manifest.Capabilities.EnvRead) != 8 {
-		t.Fatalf("env_read count = %d, want 8: %v", len(manifest.Capabilities.EnvRead), manifest.Capabilities.EnvRead)
+	wantCommands := map[string]cmdDef{
+		"agentic-board":        {Type: "build", Driver: "go-v1", SourceDir: "tools/agentic-board/cmd/agentic-board"},
+		"agentic-board-server": {Type: "build", Driver: "go-v1", SourceDir: "tools/agentic-board/cmd/agentic-board-server"},
+	}
+	if !reflect.DeepEqual(manifest.Commands, wantCommands) {
+		t.Fatalf("commands = %+v, want %+v", manifest.Commands, wantCommands)
+	}
+	if len(manifest.Dependencies) != 0 {
+		t.Fatalf("expected empty manifest dependencies, got %+v", manifest.Dependencies)
 	}
 
-	// 2. Validate go.mod permits ONLY first-party agentquery v1.8.0 (AB-CLI-008) and ZERO cobraext imports.
+	// 2. Validate go.mod permits ONLY first-party agentquery v1.8.0 (AB-CLI-008) and strict runtime-import allowlist.
 	modDir := filepath.Join(repoRoot, "tools", "agentic-board")
 	rawMod, err := os.ReadFile(filepath.Join(modDir, "go.mod"))
 	if err != nil {
 		t.Fatalf("read go.mod: %v", err)
 	}
+	var requires []string
 	for _, line := range strings.Split(string(rawMod), "\n") {
 		trim := strings.TrimSpace(line)
-		if strings.HasPrefix(trim, "require ") || (strings.Contains(trim, " v") && !strings.HasPrefix(trim, "module ") && !strings.HasPrefix(trim, "go ")) {
-			if strings.Contains(trim, "// indirect") {
-				continue
-			}
-			if !strings.Contains(trim, "github.com/relux-works/skill-agent-facing-api/agentquery v1.8.0") {
-				t.Fatalf("unexpected direct dependency in go.mod: %q", trim)
-			}
+		if trim == "" || strings.HasPrefix(trim, "//") || strings.HasPrefix(trim, "module ") || strings.HasPrefix(trim, "go ") || trim == "require (" || trim == ")" {
+			continue
 		}
+		trim = strings.TrimPrefix(trim, "require ")
+		requires = append(requires, trim)
+	}
+	wantRequires := []string{"github.com/relux-works/skill-agent-facing-api/agentquery v1.8.0"}
+	if !reflect.DeepEqual(requires, wantRequires) {
+		t.Fatalf("go.mod requires = %v, want exact %v", requires, wantRequires)
 	}
 	fset := token.NewFileSet()
 	err = filepath.WalkDir(modDir, func(path string, d fs.DirEntry, err error) error {
@@ -681,9 +794,16 @@ func TestPackagingManifestSchema9AndDependencyHygiene(t *testing.T) {
 		}
 		for _, imp := range af.Imports {
 			p := strings.Trim(imp.Path.Value, `"`)
-			if strings.HasPrefix(p, "github.com/spf13/") || strings.Contains(p, "agentquery/cobraext") {
-				t.Fatalf("forbidden third-party/cobraext import %q in %s", p, path)
+			if !strings.Contains(p, ".") {
+				continue // Go standard library
 			}
+			if strings.HasPrefix(p, "github.com/relux-works/agentic-board/") {
+				continue // local module packages
+			}
+			if p == "github.com/relux-works/skill-agent-facing-api/agentquery" {
+				continue // sole approved first-party pure-stdlib root package
+			}
+			t.Fatalf("forbidden external import %q in %s", p, path)
 		}
 		return nil
 	})

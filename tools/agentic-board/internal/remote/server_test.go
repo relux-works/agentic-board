@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -197,7 +198,14 @@ func TestServerStrictJSONDuplicateKeysAndPreStorageValidation(t *testing.T) {
 		{http.MethodPost, "/v1/projects/demo/elements", `{"type":"task","title":"a"} {"trailing":1}`, nil},
 		{http.MethodPost, "/v1/projects/demo/elements", `{"type":"task","title":"a"}`, map[string]string{"If-Match": "rev-1"}},
 		{http.MethodPut, "/v1/projects/demo/elements/TASK-001/resources/a.txt", "hi", map[string]string{"X-Resource-Kind": "file", "X-Resource-Description": "%ZZ"}},
+		{http.MethodPut, "/v1/projects/demo/elements/TASK-001/resources/lnk", "https://example.com", map[string]string{"X-Resource-Kind": "link"}},
 		{http.MethodGet, "/v1/projects/demo/elements?blocked=notabool", "", nil},
+		{http.MethodGet, "/v1/projects/demo/elements?type=bogus", "", nil},
+		{http.MethodGet, "/v1/projects/demo/elements?status=bogus", "", nil},
+		{http.MethodGet, "/v1/projects/demo/elements?blocked=%ZZ", "", nil},
+		{http.MethodGet, "/v1/projects/demo/frontier?type=bogus", "", nil},
+		{http.MethodGet, "/v1/projects/demo/plan?scope=TASK-000", "", nil},
+		{http.MethodGet, "/v1/projects/demo/elements/TASK-000", "", nil},
 	}
 	for _, tc := range cases {
 		rec := doRaw(t, srv, tc.method, tc.path, []byte(tc.body), tc.hdr)
@@ -381,6 +389,155 @@ func TestServerHTTPAndUnixLifecycleAndEscapedResourceRoundTrip(t *testing.T) {
 	}
 }
 
+func TestDelayedBodyTimeoutActiveDrainTypedCyclesAndExactCapExport(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Real listener: delayed request body interrupted at RequestBudget -> 503 unavailable!
+	root := t.TempDir()
+	srv, err := remote.NewServer(remote.ServerOptions{
+		ListenAddr:    "127.0.0.1:0",
+		RequestBudget: 90 * time.Millisecond,
+		ReadTimeout:   5 * time.Second,
+		WriteTimeout:  5 * time.Second,
+		OpenProject: func(ctx context.Context, projectID string, create bool) (model.DataProvider, error) {
+			dir := filepath.Join(root, projectID)
+			if create {
+				return localfs.InitWithContext(ctx, dir, projectID)
+			}
+			return localfs.OpenWithProject(ctx, dir, projectID)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lns, err := srv.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := lns[0].Addr().String()
+	serveCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(serveCtx, lns) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+	}()
+
+	for _, reqPath := range []string{"/v1/projects/demo/elements", "/v1/projects"} {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = io.WriteString(conn, "POST "+reqPath+" HTTP/1.1\r\nHost: "+addr+"\r\nContent-Length: 100\r\nContent-Type: application/json\r\n\r\n{\"")
+		if err != nil {
+			_ = conn.Close()
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		respBytes, _ := io.ReadAll(conn)
+		_ = conn.Close()
+		if !strings.Contains(string(respBytes), "503 Service Unavailable") || !strings.Contains(string(respBytes), `"unavailable"`) {
+			t.Fatalf("delayed body on %s did not return 503 unavailable: %q", reqPath, string(respBytes))
+		}
+	}
+
+	// 2. Active-request drain on Serve shutdown + typed cycles detail + exact-cap /export without trailing newline.
+	inHandler := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	drainSrv, err := remote.NewServer(remote.ServerOptions{
+		ListenAddr: "127.0.0.1:0",
+		OpenProject: func(ctx context.Context, projectID string, create bool) (model.DataProvider, error) {
+			if projectID == "drain" {
+				close(inHandler)
+				<-releaseHandler
+			}
+			dir := filepath.Join(root, projectID)
+			if create {
+				return localfs.InitWithContext(ctx, dir, projectID)
+			}
+			return localfs.OpenWithProject(ctx, dir, projectID)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := localfs.Init(filepath.Join(root, "drain"), "drain"); err != nil {
+		t.Fatal(err)
+	}
+	drainLns, err := drainSrv.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	drainAddr := drainLns[0].Addr().String()
+	drainCtx, drainCancel := context.WithCancel(ctx)
+	drainDone := make(chan error, 1)
+	go func() { drainDone <- drainSrv.Serve(drainCtx, drainLns) }()
+
+	reqDone := make(chan int, 1)
+	go func() {
+		resp, err := http.Get("http://" + drainAddr + "/v1/projects/drain/info")
+		if err != nil {
+			reqDone <- -1
+			return
+		}
+		_ = resp.Body.Close()
+		reqDone <- resp.StatusCode
+	}()
+	<-inHandler
+	drainCancel()
+	select {
+	case err := <-drainDone:
+		t.Fatalf("Serve returned before active request finished: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(releaseHandler)
+	if code := <-reqDone; code != http.StatusOK {
+		t.Fatalf("drained active request status = %d, want 200", code)
+	}
+	if err := <-drainDone; err != nil {
+		t.Fatalf("Serve drain error: %v", err)
+	}
+
+	// 3. Typed []model.Cycle error detail parity + /export exact JSON without trailing newline.
+	cli, err := remote.NewClient(remote.ClientOptions{Endpoint: "http://" + addr, Project: "cyc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	if err := cli.CreateProject(ctx, "cyc"); err != nil {
+		t.Fatal(err)
+	}
+	a, _, err := cli.Create(ctx, model.CreateInput{Type: model.TypeTask, Title: "A"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _, err := cli.Create(ctx, model.CreateInput{Type: model.TypeTask, Title: "B", BlockedBy: []string{a.ID}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = cli.Link(ctx, a.ID, b.ID, nil)
+	me, ok := model.AsError(err)
+	if !ok || me.Code != model.CodeDependencyCycle {
+		t.Fatalf("expected dependency_cycle, got %v", err)
+	}
+	cycles, ok := me.Details["cycles"].([]model.Cycle)
+	if !ok || len(cycles) == 0 {
+		t.Fatalf("remote cycle details not decoded as []model.Cycle: %#v", me.Details)
+	}
+	// Raw /export response must NOT append a trailing newline (preserves exact 32 MiB round-trip!).
+	resp, err := http.Get("http://" + addr + "/v1/projects/cyc/export")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawExp, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil || len(rawExp) == 0 || rawExp[len(rawExp)-1] == '\n' {
+		t.Fatalf("/export appended trailing newline or failed: len=%d last=%q err=%v", len(rawExp), rawExp[len(rawExp)-1], err)
+	}
+}
+
 func TestClientRejectsMalformedEndpoints(t *testing.T) {
 	for _, bad := range []string{
 		"ftp://127.0.0.1:8080",
@@ -432,13 +589,35 @@ func FuzzIfMatchAndWirePath(f *testing.F) {
 
 func TestMutKill_Remote_AuthConstantTime(t *testing.T) {
 	srv, _ := newTestServer(t, "top-secret")
+	rec := doRaw(t, srv, http.MethodGet, "/v1/projects", nil, map[string]string{"Authorization": "Bearer wrong"})
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("MUTATION_KILL:remote-auth-gate wrong bearer token got %d, want 401", rec.Code)
+	}
+}
+
+func TestMutKill_Remote_AuthHealthMethod(t *testing.T) {
+	srv, _ := newTestServer(t, "top-secret")
 	rec := doRaw(t, srv, http.MethodPost, "/v1/health", nil, nil)
 	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("MUTATION_KILL:remote-auth-gate POST /v1/health without token got %d, want 401", rec.Code)
+		t.Fatalf("MUTATION_KILL:remote-auth-health-method POST /v1/health without token got %d, want 401", rec.Code)
 	}
-	rec2 := doRaw(t, srv, http.MethodGet, "/v1/projects", nil, map[string]string{"Authorization": "Bearer wrong"})
-	if rec2.Code != http.StatusUnauthorized {
-		t.Fatalf("MUTATION_KILL:remote-auth-gate wrong bearer token got %d, want 401", rec2.Code)
+}
+
+func TestMutKill_Remote_InfoTargetSanitize(t *testing.T) {
+	srv, root := newTestServer(t, "")
+	if _, err := localfs.Init(filepath.Join(root, "demo"), "demo"); err != nil {
+		t.Fatal(err)
+	}
+	rec := doRaw(t, srv, http.MethodGet, "/v1/projects/demo/info", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /info status = %d, want 200", rec.Code)
+	}
+	var info model.BoardInfo
+	if err := json.Unmarshal(rec.Body.Bytes(), &info); err != nil {
+		t.Fatal(err)
+	}
+	if info.Target != "" {
+		t.Fatalf("MUTATION_KILL:remote-info-target-sanitize leaked local target %q", info.Target)
 	}
 }
 
@@ -503,11 +682,11 @@ func TestMutKill_Remote_Uint64Details(t *testing.T) {
 	defer cli.Close()
 	_, rev, err := cli.Create(context.Background(), model.CreateInput{Type: model.TypeTask, Title: "x"}, nil)
 	if rev != 0 {
-		t.Fatalf("MUTATION_KILL:remote-uint64-details expected zero rev on error, got %d", rev)
+		t.Fatalf("expected zero rev on error, got %d", rev)
 	}
 	me, ok := model.AsError(err)
 	if !ok || me.Code != model.CodeRevisionConflict {
-		t.Fatalf("MUTATION_KILL:remote-uint64-details expected revision_conflict, got %v", err)
+		t.Fatalf("expected revision_conflict, got %v", err)
 	}
 	gotExp, ok1 := me.Details["expected"].(uint64)
 	gotAct, ok2 := me.Details["actual"].(uint64)

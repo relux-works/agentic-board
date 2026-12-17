@@ -262,6 +262,32 @@ func ValidateBoardStateStructure(s *BoardState) error {
 		if strings.TrimSpace(el.Title) == "" || !ValidStatus(el.Status) || !ValidPriority(el.Priority) {
 			return NewError(CodeStorageError, "invalid element metadata in board manifest")
 		}
+		for _, pair := range [][2]string{
+			{"title", el.Title}, {"repo", el.Repo}, {"assignee", el.Assignee},
+			{"branch", el.Branch}, {"commit_sha", el.CommitSHA},
+		} {
+			if err := ValidateSingleLine(pair[0], pair[1]); err != nil {
+				return NewError(CodeStorageError, "invalid element "+pair[0]+" in board manifest")
+			}
+		}
+		for _, lbl := range el.Labels {
+			if err := ValidateSingleLine("label", lbl); err != nil {
+				return NewError(CodeStorageError, "invalid element label in board manifest")
+			}
+		}
+		for _, item := range el.Checklist {
+			if strings.TrimSpace(item.Text) == "" {
+				return NewError(CodeStorageError, "empty checklist item in board manifest")
+			}
+		}
+		for _, n := range el.Notes {
+			if strings.TrimSpace(n.Text) == "" {
+				return NewError(CodeStorageError, "empty note text in board manifest")
+			}
+			if err := ValidateSingleLine("note_author", n.Author); err != nil {
+				return NewError(CodeStorageError, "invalid note author in board manifest")
+			}
+		}
 		seenRes := make(map[string]bool, len(el.Resources))
 		for _, r := range el.Resources {
 			if err := ValidateResourceName(r.Name); err != nil {

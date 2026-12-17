@@ -130,7 +130,7 @@ func TestOrderedPersistenceEventsAndFailureMatrix(t *testing.T) {
 	s, err := openStore(ctx, dir, "fixture", true, false, func(ev string) error {
 		initEvents = append(initEvents, ev)
 		return nil
-	})
+	}, nil)
 	must(t, err)
 	defer s.Close()
 	wantInit := []string{"blobs_dir_sync", "manifest_write", "manifest_sync", "manifest_close", "manifest_rename", "root_dir_sync", "parent_dir_sync"}
@@ -274,23 +274,36 @@ func TestOrderedPersistenceEventsAndFailureMatrix(t *testing.T) {
 				return errors.New("injected recovery sync fail")
 			}
 			return nil
-		})
+		}, nil)
 		wantErr(t, err, model.ErrStorageError)
 		for _, sha := range []string{oldRes.SHA256, newSHA} {
 			if _, err := os.Stat(filepath.Join(d, "blobs", sha)); err != nil {
 				t.Fatalf("generation blob %s deleted despite recovery_root_dir_sync failure", sha)
 			}
 		}
-		// Fresh Open with working sync executes recovery_blobs_dir_sync + recovery_root_dir_sync, then retires gen1!
-		var recEvents []string
-		reopened, err := openStore(ctx, d, "", false, true, func(ev string) error {
-			recEvents = append(recEvents, ev)
-			return nil
+		// Fresh Open with failing real recovery_blobs dirSync MUST also fail and preserve BOTH generations!
+		_, err = openStore(ctx, d, "", false, true, nil, func(name string, dir *os.Root) error {
+			if name == "recovery_blobs" {
+				return errors.New("injected real recovery_blobs sync fail")
+			}
+			return syncRootDir(dir)
+		})
+		wantErr(t, err, model.ErrStorageError)
+		for _, sha := range []string{oldRes.SHA256, newSHA} {
+			if _, err := os.Stat(filepath.Join(d, "blobs", sha)); err != nil {
+				t.Fatalf("generation blob %s deleted despite recovery_blobs sync failure", sha)
+			}
+		}
+		// Fresh Open with working sync executes real recovery_blobs + recovery_root dirSync, then retires gen1!
+		var recSyncs []string
+		reopened, err := openStore(ctx, d, "", false, true, nil, func(name string, dir *os.Root) error {
+			recSyncs = append(recSyncs, name)
+			return syncRootDir(dir)
 		})
 		must(t, err)
 		defer reopened.Close()
-		if !slices.Contains(recEvents, "recovery_blobs_dir_sync") || !slices.Contains(recEvents, "recovery_root_dir_sync") {
-			t.Fatalf("missing pre-GC recovery sync barrier: %v", recEvents)
+		if !slices.Equal(recSyncs, []string{"recovery_blobs", "recovery_root", "gc_blobs"}) {
+			t.Fatalf("missing pre-GC recovery real sync barrier: %v", recSyncs)
 		}
 		if _, err := os.Stat(filepath.Join(d, "blobs", oldRes.SHA256)); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("old gen1 blob was not swept after durable recovery")
@@ -521,13 +534,31 @@ func TestSymlinksFIFOsAndManifestTampering(t *testing.T) {
 		must(t, os.Remove(blobFile))
 	}
 
-	// Symlink at board.json (in-root to board.lock) MUST be refused!
+	// Symlink at board.json, board.lock, and blobs/ MUST all be refused!
 	d2 := t.TempDir()
 	s2 := initStore(t, d2)
 	must(t, os.Remove(filepath.Join(d2, "board.json")))
 	must(t, os.Symlink("board.lock", filepath.Join(d2, "board.json")))
 	_, err = s2.Info(ctx)
 	wantErr(t, err, model.ErrStorageError)
+
+	dLock := t.TempDir()
+	sLock := initStore(t, dLock)
+	outsideLock := filepath.Join(t.TempDir(), "ext.lock")
+	must(t, os.WriteFile(outsideLock, nil, 0600))
+	must(t, os.Remove(filepath.Join(dLock, "board.lock")))
+	must(t, os.Symlink(outsideLock, filepath.Join(dLock, "board.lock")))
+	_, err = sLock.Info(ctx)
+	wantErr(t, err, model.ErrStorageError)
+
+	dBlobs := t.TempDir()
+	sBlobs := initStore(t, dBlobs)
+	bTask := task(t, sBlobs)
+	outsideBlobs := t.TempDir()
+	must(t, os.RemoveAll(filepath.Join(dBlobs, "blobs")))
+	must(t, os.Symlink(outsideBlobs, filepath.Join(dBlobs, "blobs")))
+	_, _, err = sBlobs.AttachResource(ctx, bTask.ID, model.ResourceInput{Kind: "file", Name: "f.txt"}, strings.NewReader("x"), nil)
+	wantErr(t, err, model.ErrInvalidResource)
 
 	// Case-folded duplicate keys / incomplete manifest MUST be refused!
 	d3 := t.TempDir()
@@ -655,6 +686,156 @@ func TestLinkedWorktreeAndRemoteConfigDiscovery(t *testing.T) {
 	wantErr(t, err, model.ErrInvalidRequest)
 }
 
+func TestGate2StorageHardeningRegressions(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. P0 APFS case-insensitive GC regression: uppercase hex blob filename must FAIL completeness and NEVER be unlinked!
+	t.Run("uppercase-blob-preserved-no-gc", func(t *testing.T) {
+		dir := t.TempDir()
+		s := initStore(t, dir)
+		el := task(t, s)
+		res, _, err := s.AttachResource(ctx, el.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("important"), nil)
+		must(t, err)
+		lowerPath := filepath.Join(dir, "blobs", res.SHA256)
+		upperName := strings.ToUpper(res.SHA256)
+		upperPath := filepath.Join(dir, "blobs", upperName)
+		tmpPath := filepath.Join(dir, "blobs", "tmp-case-swap")
+		must(t, os.Rename(lowerPath, tmpPath))
+		must(t, os.Rename(tmpPath, upperPath))
+		// Trigger a mutation that enters Step 4 completeness verification.
+		_, _, err = s.AddNote(ctx, el.ID, "lead", "note", nil)
+		me := wantErr(t, err, model.ErrStorageError)
+		if me.Details["committed"] != true || me.Details["incomplete_siblings"] != true {
+			t.Fatalf("expected committed+incomplete_siblings on non-canonical blob case, got %+v", me)
+		}
+		// Verify the live uppercase blob was NOT deleted by GC!
+		entries, rerr := os.ReadDir(filepath.Join(dir, "blobs"))
+		must(t, rerr)
+		found := false
+		for _, e := range entries {
+			if e.Name() == upperName {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("P0 REGRESSION: GC deleted live uppercase blob %s", upperName)
+		}
+	})
+
+	// 2. Conflicting sizes for the same digest MUST fail collectReferencedDigests.
+	t.Run("conflicting-sizes-same-digest", func(t *testing.T) {
+		sha := sha256Hex([]byte("abc"))
+		st := &model.BoardState{
+			Project: "fixture", SchemaVersion: model.SchemaVersion, Counters: map[string]uint64{"task": 1},
+			Elements: []model.Element{{
+				ID: "TASK-001", Type: "task", Title: "t", Status: "open", Priority: "medium",
+				Resources: []model.Resource{
+					{Name: "a", Kind: "file", SHA256: sha, Size: 999},
+					{Name: "b", Kind: "file", SHA256: sha, Size: 3},
+				},
+			}},
+		}
+		if _, err := collectReferencedDigests(st); !errors.Is(err, model.ErrStorageError) {
+			t.Fatalf("expected ErrStorageError for conflicting sizes on same digest, got %v", err)
+		}
+	})
+
+	// 3. isIgnorableDirSyncErr permits ONLY syscall.EINVAL (never ENOTSUP/EROFS).
+	t.Run("dir-sync-errno-strict", func(t *testing.T) {
+		if !isIgnorableDirSyncErr(syscall.EINVAL) {
+			t.Fatal("EINVAL should be ignorable")
+		}
+		for _, fatal := range []error{syscall.ENOTSUP, syscall.EROFS, syscall.EIO} {
+			if isIgnorableDirSyncErr(fatal) {
+				t.Fatalf("dir sync error %v must NOT be ignored", fatal)
+			}
+		}
+	})
+
+	// 4. Init inside a pre-existing empty directory MUST still execute parent_dir_sync.
+	t.Run("init-preexisting-empty-dir-syncs-parent", func(t *testing.T) {
+		existingEmpty := t.TempDir()
+		var events []string
+		s, err := openStore(ctx, existingEmpty, "fixture", true, false, func(ev string) error {
+			events = append(events, ev)
+			return nil
+		}, nil)
+		must(t, err)
+		defer s.Close()
+		if !slices.Contains(events, "parent_dir_sync") {
+			t.Fatalf("pre-existing empty dir Init skipped parent_dir_sync: %v", events)
+		}
+	})
+
+	// 5. Same-size corrupt blob MUST fail ReadResource with ErrStorageError; valid blob still streams intact.
+	t.Run("read-resource-verifies-sha256", func(t *testing.T) {
+		dir := t.TempDir()
+		s := initStore(t, dir)
+		el := task(t, s)
+		res, _, err := s.AttachResource(ctx, el.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("gooddata"), nil)
+		must(t, err)
+		// Overwrite blob with same-length corrupt bytes.
+		must(t, os.WriteFile(filepath.Join(dir, "blobs", res.SHA256), []byte("baddata!"), 0600))
+		if _, _, _, err := s.ReadResource(ctx, el.ID, "f"); !errors.Is(err, model.ErrStorageError) {
+			t.Fatalf("corrupt same-size ReadResource = %v, want ErrStorageError", err)
+		}
+	})
+
+	// 6. Degraded-state repair with TWO missing blobs must NOT deadlock removing them one at a time.
+	t.Run("degraded-two-missing-blobs-repairable", func(t *testing.T) {
+		dir := t.TempDir()
+		s := initStore(t, dir)
+		el := task(t, s)
+		r1, _, err := s.AttachResource(ctx, el.ID, model.ResourceInput{Kind: "file", Name: "r1"}, strings.NewReader("one"), nil)
+		must(t, err)
+		r2, _, err := s.AttachResource(ctx, el.ID, model.ResourceInput{Kind: "file", Name: "r2"}, strings.NewReader("two"), nil)
+		must(t, err)
+		must(t, os.Remove(filepath.Join(dir, "blobs", r1.SHA256)))
+		must(t, os.Remove(filepath.Join(dir, "blobs", r2.SHA256)))
+
+		// Removing r1 commits manifest (still missing r2 -> committed:true, incomplete_siblings:true).
+		_, err = s.RemoveResource(ctx, el.ID, "r1", nil)
+		me := wantErr(t, err, model.ErrStorageError)
+		if me.Details["committed"] != true || me.Details["incomplete_siblings"] != true {
+			t.Fatalf("first degraded repair returned %+v", me)
+		}
+		// Removing r2 now succeeds cleanly and restores full health!
+		_, err = s.RemoveResource(ctx, el.ID, "r2", nil)
+		must(t, err)
+		diag, err := s.Diagnose(ctx)
+		must(t, err)
+		if !diag.Healthy {
+			t.Fatalf("board not healthy after repairing both missing blobs: %+v", diag)
+		}
+	})
+
+	// 7. Context cancellation during blob publication MUST abort before manifest rename.
+	t.Run("cancel-during-blob-publish-aborts-before-rename", func(t *testing.T) {
+		dir := t.TempDir()
+		s := initStore(t, dir)
+		el := task(t, s)
+		infoBefore, err := s.Info(ctx)
+		must(t, err)
+		cctx, cancel := context.WithCancel(ctx)
+		s.backend.dirSync = func(name string, root *os.Root) error {
+			if name == "blobs" {
+				cancel()
+			}
+			return syncRootDir(root)
+		}
+		_, _, err = s.AttachResource(cctx, el.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("payload"), nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled before rename, got %v", err)
+		}
+		s.backend.dirSync = nil
+		infoAfter, err := s.Info(ctx)
+		must(t, err)
+		if infoAfter.Revision != infoBefore.Revision {
+			t.Fatalf("cancelled publish committed manifest: rev %d -> %d", infoBefore.Revision, infoAfter.Revision)
+		}
+	})
+}
+
 // Dedicated single-purpose mutation kill tests with unique MUTATION_KILL markers.
 
 func TestMutKill_LocalFS_CASConflict(t *testing.T) {
@@ -663,6 +844,15 @@ func TestMutKill_LocalFS_CASConflict(t *testing.T) {
 	stale := model.Revision(0)
 	if _, _, err := s.AddNote(t.Context(), el.ID, "w", "hi", &stale); !errors.Is(err, model.ErrRevisionConflict) {
 		t.Fatalf("MUTATION_KILL:localfs-cas-conflict expected ErrRevisionConflict, got %v", err)
+	}
+}
+
+func TestMutKill_LocalFS_ManifestSizeCap(t *testing.T) {
+	s := initStore(t, t.TempDir())
+	el := task(t, s)
+	huge := strings.Repeat("A", model.MaxJSONBytes)
+	if _, _, err := s.Update(t.Context(), el.ID, model.UpdatePatch{Description: &huge}, nil); !errors.Is(err, model.ErrPayloadTooLarge) {
+		t.Fatalf("MUTATION_KILL:localfs-manifest-size-cap expected ErrPayloadTooLarge, got %v", err)
 	}
 }
 
@@ -689,17 +879,39 @@ func TestMutKill_LocalFS_ReusedBlobDirSync(t *testing.T) {
 	_, _, err := s.AttachResource(t.Context(), el.ID, model.ResourceInput{Kind: "file", Name: "a"}, strings.NewReader("same"), nil)
 	must(t, err)
 	synced := false
-	s.backend.hook = func(ev string) error {
-		if ev == "blobs_dir_sync" {
+	s.backend.dirSync = func(name string, root *os.Root) error {
+		if name == "blobs" {
 			synced = true
 		}
-		return nil
+		return syncRootDir(root)
 	}
-	// Mutating metadata while keeping existing blob exercises reused-blob dir sync with empty staged map.
+	// Mutating metadata while keeping existing blob exercises real reused-blob dirSync with empty staged map.
 	_, _, err = s.AddNote(t.Context(), el.ID, "lead", "keep blob", nil)
 	must(t, err)
 	if !synced {
-		t.Fatalf("MUTATION_KILL:localfs-reused-blob-dir-sync blobs_dir_sync did not run for reused blob")
+		t.Fatalf("MUTATION_KILL:localfs-reused-blob-dir-sync real blobs dirSync did not run for reused blob")
+	}
+}
+
+func TestMutKill_LocalFS_CommitRootSyncBarrier(t *testing.T) {
+	dir := t.TempDir()
+	s := initStore(t, dir)
+	el := task(t, s)
+	oldRes, _, err := s.AttachResource(t.Context(), el.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("v1"), nil)
+	must(t, err)
+	s.backend.dirSync = func(name string, root *os.Root) error {
+		if name == "commit_root" {
+			return errors.New("real commit_root sync fail")
+		}
+		return syncRootDir(root)
+	}
+	_, _, err = s.AttachResource(t.Context(), el.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("v2"), nil)
+	me, ok := model.AsError(err)
+	if !ok || me.Code != model.CodeStorageError || me.Details["commit_uncertain"] != true {
+		t.Fatalf("MUTATION_KILL:localfs-commit-root-sync-barrier expected commit_uncertain storage_error, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "blobs", oldRes.SHA256)); statErr != nil {
+		t.Fatalf("MUTATION_KILL:localfs-commit-root-sync-barrier old generation blob deleted after sync failure")
 	}
 }
 
@@ -724,6 +936,43 @@ func TestMutKill_LocalFS_CompletenessGateSkipsGC(t *testing.T) {
 	}
 }
 
+func TestMutKill_LocalFS_GCCanonicalCase(t *testing.T) {
+	dir := t.TempDir()
+	s := initStore(t, dir)
+	el := task(t, s)
+	res, _, err := s.AttachResource(t.Context(), el.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("important"), nil)
+	must(t, err)
+	tmp := filepath.Join(dir, "blobs", "tmp-case")
+	must(t, os.Rename(filepath.Join(dir, "blobs", res.SHA256), tmp))
+	must(t, os.Rename(tmp, filepath.Join(dir, "blobs", strings.ToUpper(res.SHA256))))
+	_, _, err = s.AddNote(t.Context(), el.ID, "lead", "trigger verify", nil)
+	if !errors.Is(err, model.ErrStorageError) {
+		t.Fatalf("MUTATION_KILL:localfs-gc-canonical-case uppercase blob passed completeness check: %v", err)
+	}
+}
+
+func TestMutKill_LocalFS_RecoveryBlobsSyncBarrier(t *testing.T) {
+	dir := t.TempDir()
+	s := initStore(t, dir)
+	el := task(t, s)
+	_, _, err := s.AttachResource(t.Context(), el.ID, model.ResourceInput{Kind: "file", Name: "f"}, strings.NewReader("v1"), nil)
+	must(t, err)
+	orphan := sha256Hex([]byte("orphan"))
+	must(t, os.WriteFile(filepath.Join(dir, "blobs", orphan), []byte("orphan"), 0600))
+	_, err = openStore(t.Context(), dir, "", false, true, nil, func(name string, root *os.Root) error {
+		if name == "recovery_blobs" {
+			return errors.New("real recovery_blobs sync failed")
+		}
+		return syncRootDir(root)
+	})
+	if err == nil {
+		t.Fatalf("MUTATION_KILL:localfs-recovery-blobs-sync-barrier expected error when real recovery_blobs sync fails")
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "blobs", orphan)); statErr != nil {
+		t.Fatalf("MUTATION_KILL:localfs-recovery-blobs-sync-barrier orphan deleted before recovery blobs sync succeeded")
+	}
+}
+
 func TestMutKill_LocalFS_RecoveryDirSyncBarrier(t *testing.T) {
 	dir := t.TempDir()
 	s := initStore(t, dir)
@@ -732,17 +981,32 @@ func TestMutKill_LocalFS_RecoveryDirSyncBarrier(t *testing.T) {
 	must(t, err)
 	orphan := sha256Hex([]byte("orphan"))
 	must(t, os.WriteFile(filepath.Join(dir, "blobs", orphan), []byte("orphan"), 0600))
-	_, err = openStore(t.Context(), dir, "", false, true, func(ev string) error {
-		if ev == "recovery_root_dir_sync" {
-			return errors.New("sync failed")
+	_, err = openStore(t.Context(), dir, "", false, true, nil, func(name string, root *os.Root) error {
+		if name == "recovery_root" {
+			return errors.New("real recovery_root sync failed")
 		}
-		return nil
+		return syncRootDir(root)
 	})
 	if err == nil {
-		t.Fatalf("MUTATION_KILL:localfs-recovery-sync-barrier expected error when recovery_root_dir_sync fails")
+		t.Fatalf("MUTATION_KILL:localfs-recovery-sync-barrier expected error when real recovery_root sync fails")
 	}
 	if _, statErr := os.Stat(filepath.Join(dir, "blobs", orphan)); statErr != nil {
-		t.Fatalf("MUTATION_KILL:localfs-recovery-sync-barrier orphan deleted before recovery sync barrier succeeded")
+		t.Fatalf("MUTATION_KILL:localfs-recovery-sync-barrier orphan deleted before recovery root sync succeeded")
+	}
+}
+
+func TestMutKill_LocalFS_ExpectedProjectLoad(t *testing.T) {
+	dir := t.TempDir()
+	s := initStore(t, dir)
+	s.backend.expectedProject = "fixture"
+	s.backend.mismatchCode = model.CodeStorageError
+	// Swap board.json project on disk behind an already-open store!
+	raw, err := os.ReadFile(filepath.Join(dir, "board.json"))
+	must(t, err)
+	swapped := strings.Replace(string(raw), `"project":"fixture"`, `"project":"other"`, 1)
+	must(t, os.WriteFile(filepath.Join(dir, "board.json"), []byte(swapped), 0600))
+	if _, err := s.Info(t.Context()); !errors.Is(err, model.ErrStorageError) {
+		t.Fatalf("MUTATION_KILL:localfs-expected-project-load cached store served swapped project: %v", err)
 	}
 }
 

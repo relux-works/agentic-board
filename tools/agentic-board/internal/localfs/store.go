@@ -27,7 +27,9 @@ type Store struct {
 
 type backend struct {
 	diskBlobs
-	dir string
+	dir             string
+	expectedProject string
+	mismatchCode    string
 }
 
 func (b *backend) Mode() string   { return "local" }
@@ -47,28 +49,57 @@ func OpenOrCreate(dir, project string) (*Store, error) {
 }
 
 func InitWithContext(ctx context.Context, dir, project string) (*Store, error) {
-	return openStore(ctx, dir, project, true, false, nil)
+	return openStore(ctx, dir, project, true, false, nil, nil)
 }
 
 func OpenWithContext(ctx context.Context, dir string) (*Store, error) {
-	return openStore(ctx, dir, "", false, true, nil)
+	return openStore(ctx, dir, "", false, true, nil, nil)
 }
 
 func OpenWithProject(ctx context.Context, dir, expectedProject string) (*Store, error) {
 	if expectedProject != "" && !model.ValidProjectID(expectedProject) {
 		return nil, model.NewError(model.CodeInvalidRequest, "invalid project ID")
 	}
-	return openStore(ctx, dir, expectedProject, false, true, nil)
+	return openStore(ctx, dir, expectedProject, false, true, nil, nil)
 }
 
 func OpenOrCreateWithContext(ctx context.Context, dir, project string) (*Store, error) {
 	if project != "" && !model.ValidProjectID(project) {
 		return nil, model.NewError(model.CodeInvalidRequest, "invalid project ID")
 	}
-	return openStore(ctx, dir, project, true, true, nil)
+	return openStore(ctx, dir, project, true, true, nil, nil)
 }
 
-func openStore(ctx context.Context, dir, project string, create, existing bool, hook fsHook) (*Store, error) {
+// InitInRoot initializes a new board directly inside an already-anchored parent
+// *os.Root without re-resolving pathnames externally.
+func InitInRoot(ctx context.Context, parentRoot *os.Root, parentAbs, name, project string) (*Store, error) {
+	if !model.ValidProjectID(project) {
+		return nil, model.NewError(model.CodeInvalidRequest, "invalid project ID")
+	}
+	sub, err := openSubdirSafe(parentRoot, name, true, model.CodeStorageError)
+	if err != nil {
+		return nil, err
+	}
+	return openAnchoredRoot(ctx, sub, filepath.Join(parentAbs, name), parentRoot, project, model.CodeStorageError, true, false, nil, nil)
+}
+
+// OpenInRoot opens an existing board directly inside an anchored parent *os.Root,
+// enforcing expectedProject on every subsequent locked load.
+func OpenInRoot(ctx context.Context, parentRoot *os.Root, parentAbs, name, expectedProject, mismatchCode string) (*Store, error) {
+	if expectedProject != "" && !model.ValidProjectID(expectedProject) {
+		return nil, model.NewError(model.CodeInvalidRequest, "invalid project ID")
+	}
+	sub, err := openSubdirSafe(parentRoot, name, false, model.CodeStorageError)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, model.NewError(model.CodeNotFound, "project not found")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return openAnchoredRoot(ctx, sub, filepath.Join(parentAbs, name), parentRoot, expectedProject, mismatchCode, false, true, nil, nil)
+}
+
+func openStore(ctx context.Context, dir, project string, create, existing bool, hook fsHook, dirSync func(string, *os.Root) error) (*Store, error) {
 	if create && !existing && !model.ValidProjectID(project) {
 		return nil, model.NewError(model.CodeInvalidRequest, "invalid project ID")
 	}
@@ -76,11 +107,7 @@ func openStore(ctx context.Context, dir, project string, create, existing bool, 
 	if err != nil {
 		return nil, model.WrapError(model.CodeStorageError, "resolve store path", err)
 	}
-	createdDir := false
 	if create {
-		if _, statErr := os.Lstat(abs); errors.Is(statErr, fs.ErrNotExist) {
-			createdDir = true
-		}
 		if err := os.MkdirAll(abs, 0700); err != nil {
 			return nil, model.WrapError(model.CodeStorageError, "create store directory", err)
 		}
@@ -96,8 +123,20 @@ func openStore(ctx context.Context, dir, project string, create, existing bool, 
 	if err != nil {
 		return nil, model.WrapError(model.CodeStorageError, "open store root", err)
 	}
-	b := &backend{dir: abs, diskBlobs: diskBlobs{root: root, hook: hook}}
-	err = b.locked(ctx, true, func() error {
+	return openAnchoredRoot(ctx, root, abs, nil, project, model.CodeInvalidRequest, create, existing, hook, dirSync)
+}
+
+func openAnchoredRoot(ctx context.Context, root *os.Root, abs string, parentRoot *os.Root, project, mismatchCode string, create, existing bool, hook fsHook, dirSync func(string, *os.Root) error) (*Store, error) {
+	if mismatchCode == "" {
+		mismatchCode = model.CodeInvalidRequest
+	}
+	b := &backend{
+		dir:             abs,
+		expectedProject: project,
+		mismatchCode:    mismatchCode,
+		diskBlobs:       diskBlobs{root: root, hook: hook, dirSync: dirSync},
+	}
+	err := b.locked(ctx, true, func() error {
 		_, statErr := root.Lstat("board.json")
 		if statErr == nil {
 			if !existing {
@@ -106,9 +145,6 @@ func openStore(ctx context.Context, dir, project string, create, existing bool, 
 			s, err := b.load()
 			if err != nil {
 				return err
-			}
-			if project != "" && s.Project != project {
-				return model.NewError(model.CodeInvalidRequest, "board project "+s.Project+" does not match requested project "+project)
 			}
 			return b.recoverOnOpen(&s)
 		}
@@ -129,7 +165,7 @@ func openStore(ctx context.Context, dir, project string, create, existing bool, 
 			_ = blobs.Close()
 			return model.WrapError(model.CodeStorageError, "sync blobs directory on init", err)
 		}
-		syncBlobsErr := syncRootDir(blobs)
+		syncBlobsErr := b.syncDir("init_blobs", blobs)
 		closeBlobsErr := blobs.Close()
 		if err := errors.Join(syncBlobsErr, closeBlobsErr); err != nil {
 			return model.WrapError(model.CodeStorageError, "sync blobs directory on init", err)
@@ -148,22 +184,26 @@ func openStore(ctx context.Context, dir, project string, create, existing bool, 
 		if err != nil {
 			return model.WrapError(model.CodeStorageError, "marshal initial board", err)
 		}
-		if err := b.writeManifestFile(append(data, '\n')); err != nil {
+		if err := b.writeManifestFile(ctx, append(data, '\n')); err != nil {
 			return err
 		}
 		if err := b.emit("root_dir_sync"); err != nil {
 			return model.WrapError(model.CodeStorageError, "sync root directory on init", err)
 		}
-		if err := syncRootDir(b.root); err != nil {
+		if err := b.syncDir("init_root", b.root); err != nil {
 			return model.WrapError(model.CodeStorageError, "sync root directory on init", err)
 		}
-		if createdDir {
-			if err := b.emit("parent_dir_sync"); err != nil {
+		// Always sync the parent directory after initial manifest publication,
+		// including when initializing inside a pre-existing empty directory.
+		if err := b.emit("parent_dir_sync"); err != nil {
+			return model.WrapError(model.CodeStorageError, "sync parent directory on init", err)
+		}
+		if parentRoot != nil {
+			if err := b.syncDir("init_parent", parentRoot); err != nil {
 				return model.WrapError(model.CodeStorageError, "sync parent directory on init", err)
 			}
-			if err := syncDirPath(filepath.Dir(abs)); err != nil {
-				return model.WrapError(model.CodeStorageError, "sync parent directory on init", err)
-			}
+		} else if err := syncDirPath(filepath.Dir(abs)); err != nil {
+			return model.WrapError(model.CodeStorageError, "sync parent directory on init", err)
 		}
 		return nil
 	})
@@ -198,7 +238,7 @@ func (b *backend) recoverOnOpen(s *model.BoardState) error {
 			_ = blobs.Close()
 			return model.WrapError(model.CodeStorageError, "recovery blobs dir sync failed", err)
 		}
-		syncErr := syncRootDir(blobs)
+		syncErr := b.syncDir("recovery_blobs", blobs)
 		closeErr := blobs.Close()
 		if err := errors.Join(syncErr, closeErr); err != nil {
 			return model.WrapError(model.CodeStorageError, "recovery blobs dir sync failed", err)
@@ -207,7 +247,7 @@ func (b *backend) recoverOnOpen(s *model.BoardState) error {
 	if err := b.emit("recovery_root_dir_sync"); err != nil {
 		return model.WrapError(model.CodeStorageError, "recovery root dir sync failed", err)
 	}
-	if err := syncRootDir(b.root); err != nil {
+	if err := b.syncDir("recovery_root", b.root); err != nil {
 		return model.WrapError(model.CodeStorageError, "recovery root dir sync failed", err)
 	}
 	refs, entries, err := b.verifyCompleteness(s)
@@ -344,10 +384,17 @@ func (b *backend) load() (model.BoardState, error) {
 	if err := model.ValidateBoardStateStructure(&s); err != nil {
 		return model.BoardState{}, err
 	}
+	if b.expectedProject != "" && s.Project != b.expectedProject {
+		code := b.mismatchCode
+		if code == "" {
+			code = model.CodeInvalidRequest
+		}
+		return model.BoardState{}, model.NewError(code, "board project "+s.Project+" does not match requested project "+b.expectedProject)
+	}
 	return s, nil
 }
 
-func (b *backend) writeManifestFile(data []byte) error {
+func (b *backend) writeManifestFile(ctx context.Context, data []byte) error {
 	temp := ".board-" + rand.Text()
 	f, err := createExclusiveRegular(b.root, temp, os.O_WRONLY, 0600, model.CodeStorageError)
 	if err != nil {
@@ -381,6 +428,9 @@ func (b *backend) writeManifestFile(data []byte) error {
 	}
 	if err := f.Close(); err != nil {
 		return model.WrapError(model.CodeStorageError, "close temp board manifest", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := b.emit("manifest_rename"); err != nil {
 		return model.WrapError(model.CodeStorageError, "rename temp board manifest", err)
@@ -444,14 +494,17 @@ func (b *backend) Update(ctx context.Context, expected *model.Revision, fn func(
 			return model.NewError(model.CodePayloadTooLarge, "serialized board.json exceeds size limit")
 		}
 
-		// Step 2: Publish & verify all referenced blobs + mandatory blobs/ dir sync.
-		refs := collectReferencedDigests(&s)
-		if err := b.publishBlobs(refs, stager.blobs); err != nil {
+		// Step 2: Publish & verify staged blobs + mandatory blobs/ dir sync.
+		refs, err := collectReferencedDigests(&s)
+		if err != nil {
+			return err
+		}
+		if err := b.publishBlobs(ctx, refs, stager.blobs); err != nil {
 			return err
 		}
 
 		// Step 3: Commit manifest atomically + root dir sync.
-		if err := b.writeManifestFile(manifestBytes); err != nil {
+		if err := b.writeManifestFile(ctx, manifestBytes); err != nil {
 			return err
 		}
 		if err := b.emit("root_dir_sync"); err != nil {
@@ -460,7 +513,7 @@ func (b *backend) Update(ctx context.Context, expected *model.Revision, fn func(
 				"revision":         uint64(s.Revision),
 			})
 		}
-		if err := syncRootDir(b.root); err != nil {
+		if err := b.syncDir("commit_root", b.root); err != nil {
 			return model.ErrorWithDetails(model.CodeStorageError, "manifest rename succeeded but root directory sync failed", map[string]any{
 				"commit_uncertain": true,
 				"revision":         uint64(s.Revision),

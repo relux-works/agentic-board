@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/relux-works/agentic-board/internal/domain"
 	"github.com/relux-works/agentic-board/internal/model"
 	"github.com/relux-works/skill-agent-facing-api/agentquery"
 )
@@ -77,6 +78,19 @@ func splitCSV(raw string) []string {
 		}
 	}
 	return out
+}
+
+func splitStrictCSV(raw, field string) ([]string, error) {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil, model.NewError(model.CodeInvalidRequest, field+" contains an empty entry")
+		}
+		out = append(out, part)
+	}
+	return out, nil
 }
 
 func (e *Engine) buildSchema() *agentquery.Schema[model.Element] {
@@ -177,7 +191,7 @@ func (e *Engine) buildSchema() *agentquery.Schema[model.Element] {
 			{Name: "assignee", Type: "string", Optional: true, Description: "Exact assignee"},
 			{Name: "label", Type: "string", Optional: true, Description: "Normalized label match"},
 			{Name: "blocked", Type: "bool", Optional: true, Description: "true = has unfinished blockers, false = unblocked"},
-			{Name: "search", Type: "string", Optional: true, Description: "Case-insensitive substring over title, description, notes"},
+			{Name: "search", Type: "string", Optional: true, Description: "Case-insensitive substring over id, title, description, acceptance_criteria"},
 			{Name: "skip", Type: "int", Optional: true, Default: 0},
 			{Name: "take", Type: "int", Optional: true},
 		},
@@ -708,18 +722,7 @@ func elementIsBlocked(el model.Element, byID map[string]model.Element) bool {
 }
 
 func matchesSearchSubstring(el model.Element, needle string) bool {
-	if needle == "" {
-		return true
-	}
-	if strings.Contains(strings.ToLower(el.Title), needle) || strings.Contains(strings.ToLower(el.Description), needle) {
-		return true
-	}
-	for _, n := range el.Notes {
-		if strings.Contains(strings.ToLower(n.Text), needle) {
-			return true
-		}
-	}
-	return false
+	return domain.MatchesSearch(el, needle)
 }
 
 func (e *Engine) opList(ctx agentquery.OperationContext[model.Element]) (any, error) {
@@ -764,46 +767,66 @@ func (e *Engine) opSummary(ctx agentquery.OperationContext[model.Element]) (any,
 	if e.provider == nil {
 		return nil, model.NewError(model.CodeUnavailable, "board provider is unavailable")
 	}
-	info, err := e.provider.Info(e.curCtx)
-	if err != nil {
-		return nil, err
-	}
-	frontier, _, err := e.provider.Frontier(e.curCtx, model.FrontierOptions{})
-	if err != nil {
-		return nil, err
-	}
-	items, _, err := e.loadElements()
-	if err != nil {
-		return nil, err
-	}
-	byID := make(map[string]model.Element, len(items))
-	for _, el := range items {
-		byID[el.ID] = el
-	}
-	blockedCount := 0
-	for _, el := range items {
-		if elementIsBlocked(el, byID) {
-			blockedCount++
+	const maxAttempts = 3
+	for attempt := range maxAttempts {
+		info, err := e.provider.Info(e.curCtx)
+		if err != nil {
+			return nil, err
 		}
+		frontier, frontierRev, err := e.provider.Frontier(e.curCtx, model.FrontierOptions{})
+		if err != nil {
+			return nil, err
+		}
+		if frontierRev != info.Revision {
+			continue
+		}
+		var (
+			items   []model.Element
+			listRev model.Revision
+		)
+		if attempt == 0 && e.curItemsLoaded && e.curRev == info.Revision {
+			items, listRev = e.curItems, e.curRev
+		} else {
+			items, listRev, err = e.provider.List(e.curCtx, model.ListFilter{})
+			if err != nil {
+				return nil, err
+			}
+			e.curItems = items
+			e.curRev = listRev
+			e.curItemsLoaded = true
+		}
+		if listRev != info.Revision {
+			continue
+		}
+		byID := make(map[string]model.Element, len(items))
+		for _, el := range items {
+			byID[el.ID] = el
+		}
+		blockedCount := 0
+		for _, el := range items {
+			if elementIsBlocked(el, byID) {
+				blockedCount++
+			}
+		}
+		byType := info.ByType
+		if byType == nil {
+			byType = map[string]int{}
+		}
+		byStatus := info.ByStatus
+		if byStatus == nil {
+			byStatus = map[string]int{}
+		}
+		return map[string]any{
+			"project":        info.Project,
+			"revision":       info.Revision,
+			"total_elements": info.TotalElements,
+			"by_type":        byType,
+			"by_status":      byStatus,
+			"frontier_count": len(frontier),
+			"blocked_count":  blockedCount,
+		}, nil
 	}
-	byType := info.ByType
-	if byType == nil {
-		byType = map[string]int{}
-	}
-	byStatus := info.ByStatus
-	if byStatus == nil {
-		byStatus = map[string]int{}
-	}
-	return map[string]any{
-		"project":        info.Project,
-		"mode":           info.Mode,
-		"revision":       info.Revision,
-		"total_elements": info.TotalElements,
-		"by_type":        byType,
-		"by_status":      byStatus,
-		"frontier_count": len(frontier),
-		"blocked_count":  blockedCount,
-	}, nil
+	return nil, model.NewError(model.CodeUnavailable, "board revision changed while computing summary; retry")
 }
 
 func (e *Engine) opFrontier(ctx agentquery.OperationContext[model.Element]) (any, error) {
@@ -927,24 +950,109 @@ func (e *Engine) opResources(ctx agentquery.OperationContext[model.Element]) (an
 	}, nil
 }
 
-// --- Mutation handlers (all record typed errors & new revision on e.curMut*) ---
+// --- In-memory dry-run backend (reuses exact domain.Engine validators with 0 writes) ---
 
-func (e *Engine) checkDryRunCAS(ctx context.Context) (model.Revision, error) {
-	if e.provider == nil {
-		return 0, model.NewError(model.CodeUnavailable, "board provider is unavailable")
+type noopBlobStager struct{}
+
+func (noopBlobStager) StageBlob(string, []byte) error { return nil }
+
+type dryRunBackend struct {
+	state model.BoardState
+}
+
+func (b *dryRunBackend) Mode() string   { return "dry-run" }
+func (b *dryRunBackend) Target() string { return "dry-run" }
+func (b *dryRunBackend) Close() error   { return nil }
+
+func (b *dryRunBackend) View(ctx context.Context, fn func(*model.BoardState, domain.BlobReader) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	info, err := e.provider.Info(ctx)
-	if err != nil {
+	snap := cloneBoardState(b.state)
+	return fn(&snap, nil)
+}
+
+func (b *dryRunBackend) Update(ctx context.Context, expected *model.Revision, fn func(*model.BoardState, domain.BlobStager) error) (model.Revision, error) {
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if e.curExpected != nil && info.Revision != *e.curExpected {
+	if expected != nil && b.state.Revision != *expected {
 		return 0, model.NewError(model.CodeRevisionConflict, "board revision changed").WithDetails(map[string]any{
-			"expected": uint64(*e.curExpected),
-			"actual":   uint64(info.Revision),
+			"expected": uint64(*expected),
+			"actual":   uint64(b.state.Revision),
 		})
 	}
-	return info.Revision, nil
+	next := cloneBoardState(b.state)
+	if err := fn(&next, noopBlobStager{}); err != nil {
+		return 0, err
+	}
+	next.Revision++
+	b.state = next
+	return next.Revision, nil
 }
+
+func cloneElementDeep(el model.Element) model.Element {
+	el.Labels = slices.Clone(el.Labels)
+	el.BlockedBy = slices.Clone(el.BlockedBy)
+	el.Checklist = slices.Clone(el.Checklist)
+	el.Notes = slices.Clone(el.Notes)
+	el.Resources = slices.Clone(el.Resources)
+	return el
+}
+
+func cloneBoardState(s model.BoardState) model.BoardState {
+	out := s
+	out.Counters = make(map[string]uint64, len(s.Counters))
+	for k, v := range s.Counters {
+		out.Counters[k] = v
+	}
+	out.Elements = make([]model.Element, len(s.Elements))
+	for i, el := range s.Elements {
+		out.Elements[i] = cloneElementDeep(el)
+	}
+	return out
+}
+
+func buildDryRunBoardState(items []model.Element, rev model.Revision) model.BoardState {
+	counters := map[string]uint64{}
+	cloned := make([]model.Element, len(items))
+	for i, el := range items {
+		cloned[i] = cloneElementDeep(el)
+		if _, suffix, ok := strings.Cut(el.ID, "-"); ok {
+			if n, err := strconv.ParseUint(suffix, 10, 64); err == nil && n > counters[el.Type] {
+				counters[el.Type] = n
+			}
+		}
+	}
+	return model.BoardState{
+		SchemaVersion: model.SchemaVersion,
+		Revision:      rev,
+		Counters:      counters,
+		Elements:      cloned,
+	}
+}
+
+func (e *Engine) dryRunEngine(ctx context.Context) (*domain.Engine, model.Revision, error) {
+	if e.curDryEngine != nil {
+		return e.curDryEngine, e.curDryBaseRev, nil
+	}
+	items, rev, err := e.loadElements()
+	if err != nil {
+		return nil, 0, err
+	}
+	if e.curExpected != nil && rev != *e.curExpected {
+		return nil, 0, model.NewError(model.CodeRevisionConflict, "board revision changed").WithDetails(map[string]any{
+			"expected": uint64(*e.curExpected),
+			"actual":   uint64(rev),
+		})
+	}
+	be := &dryRunBackend{state: buildDryRunBoardState(items, rev)}
+	e.curDryEngine = domain.NewEngine(be, nil)
+	e.curDryBaseRev = rev
+	return e.curDryEngine, rev, nil
+}
+
+// --- Mutation handlers (all record typed errors & new revision on e.curMut*) ---
 
 func (e *Engine) recordMut(rev model.Revision, err error) error {
 	if err != nil {
@@ -964,6 +1072,14 @@ func mutID(mctx agentquery.MutationContext[model.Element]) string {
 }
 
 func (e *Engine) mutCreate(mctx agentquery.MutationContext[model.Element]) (any, error) {
+	var blockedBy []string
+	if rawBlocked, ok := mctx.ArgMap["blocked_by"]; ok {
+		parsed, err := splitStrictCSV(rawBlocked, "blocked_by")
+		if err != nil {
+			return nil, e.recordMut(0, err)
+		}
+		blockedBy = parsed
+	}
 	in := model.CreateInput{
 		Type:               strings.ToLower(mctx.ArgMap["type"]),
 		Title:              mctx.ArgMap["title"],
@@ -973,14 +1089,17 @@ func (e *Engine) mutCreate(mctx agentquery.MutationContext[model.Element]) (any,
 		Priority:           strings.ToLower(mctx.ArgMap["priority"]),
 		Repo:               mctx.ArgMap["repo"],
 		Labels:             model.NormalizeLabels(splitCSV(mctx.ArgMap["labels"])),
-		BlockedBy:          splitCSV(mctx.ArgMap["blocked_by"]),
+		BlockedBy:          blockedBy,
 	}
 	if strings.TrimSpace(in.Title) == "" {
 		return nil, e.recordMut(0, model.NewError(model.CodeInvalidRequest, "title cannot be empty"))
 	}
 	if mctx.DryRun {
-		rev, err := e.checkDryRunCAS(e.curCtx)
+		dry, rev, err := e.dryRunEngine(e.curCtx)
 		if err != nil {
+			return nil, e.recordMut(0, err)
+		}
+		if _, _, err := dry.Create(e.curCtx, in, nil); err != nil {
 			return nil, e.recordMut(0, err)
 		}
 		return map[string]any{"dry_run": true, "action": "create", "type": in.Type, "title": in.Title, "revision": rev}, nil
@@ -1032,11 +1151,11 @@ func (e *Engine) mutUpdate(mctx agentquery.MutationContext[model.Element]) (any,
 		return nil, e.recordMut(0, model.NewError(model.CodeInvalidRequest, "title cannot be empty"))
 	}
 	if mctx.DryRun {
-		rev, err := e.checkDryRunCAS(e.curCtx)
+		dry, rev, err := e.dryRunEngine(e.curCtx)
 		if err != nil {
 			return nil, e.recordMut(0, err)
 		}
-		if _, _, err := e.provider.Get(e.curCtx, id); err != nil {
+		if _, _, err := dry.Update(e.curCtx, id, patch, nil); err != nil {
 			return nil, e.recordMut(0, err)
 		}
 		return map[string]any{"dry_run": true, "action": "update", "id": strings.ToUpper(id), "revision": rev}, nil
@@ -1070,11 +1189,11 @@ func (e *Engine) mutStatus(mctx agentquery.MutationContext[model.Element]) (any,
 		patch.NoteAuthor = author
 	}
 	if mctx.DryRun {
-		rev, err := e.checkDryRunCAS(e.curCtx)
+		dry, rev, err := e.dryRunEngine(e.curCtx)
 		if err != nil {
 			return nil, e.recordMut(0, err)
 		}
-		if _, _, err := e.provider.Get(e.curCtx, id); err != nil {
+		if _, _, err := dry.Update(e.curCtx, id, patch, nil); err != nil {
 			return nil, e.recordMut(0, err)
 		}
 		return map[string]any{"dry_run": true, "action": "status", "id": strings.ToUpper(id), "status": st, "revision": rev}, nil
@@ -1098,11 +1217,11 @@ func (e *Engine) mutClaim(mctx agentquery.MutationContext[model.Element]) (any, 
 	}
 	in := model.ClaimInput{Assignee: by, Branch: mctx.ArgMap["branch"], Note: mctx.ArgMap["note"]}
 	if mctx.DryRun {
-		rev, err := e.checkDryRunCAS(e.curCtx)
+		dry, rev, err := e.dryRunEngine(e.curCtx)
 		if err != nil {
 			return nil, e.recordMut(0, err)
 		}
-		if _, _, err := e.provider.Get(e.curCtx, id); err != nil {
+		if _, _, err := dry.Claim(e.curCtx, id, in, nil); err != nil {
 			return nil, e.recordMut(0, err)
 		}
 		return map[string]any{"dry_run": true, "action": "claim", "id": strings.ToUpper(id), "by": by, "revision": rev}, nil
@@ -1126,11 +1245,11 @@ func (e *Engine) mutRelease(mctx agentquery.MutationContext[model.Element]) (any
 		Note:     mctx.ArgMap["note"],
 	}
 	if mctx.DryRun {
-		rev, err := e.checkDryRunCAS(e.curCtx)
+		dry, rev, err := e.dryRunEngine(e.curCtx)
 		if err != nil {
 			return nil, e.recordMut(0, err)
 		}
-		if _, _, err := e.provider.Get(e.curCtx, id); err != nil {
+		if _, _, err := dry.Release(e.curCtx, id, in, nil); err != nil {
 			return nil, e.recordMut(0, err)
 		}
 		return map[string]any{"dry_run": true, "action": "release", "id": strings.ToUpper(id), "revision": rev}, nil
@@ -1146,15 +1265,15 @@ func (e *Engine) mutRelease(mctx agentquery.MutationContext[model.Element]) (any
 func (e *Engine) mutLink(mctx agentquery.MutationContext[model.Element]) (any, error) {
 	id := mutID(mctx)
 	blocker := mctx.ArgMap["blocked_by"]
+	if strings.TrimSpace(blocker) == "" {
+		return nil, e.recordMut(0, model.NewError(model.CodeInvalidRequest, "blocked_by cannot be empty"))
+	}
 	if mctx.DryRun {
-		rev, err := e.checkDryRunCAS(e.curCtx)
+		dry, rev, err := e.dryRunEngine(e.curCtx)
 		if err != nil {
 			return nil, e.recordMut(0, err)
 		}
-		if _, _, err := e.provider.Get(e.curCtx, id); err != nil {
-			return nil, e.recordMut(0, err)
-		}
-		if _, _, err := e.provider.Get(e.curCtx, blocker); err != nil {
+		if _, _, err := dry.Link(e.curCtx, id, blocker, nil); err != nil {
 			return nil, e.recordMut(0, err)
 		}
 		return map[string]any{"dry_run": true, "action": "link", "id": strings.ToUpper(id), "blocked_by": strings.ToUpper(blocker), "revision": rev}, nil
@@ -1170,12 +1289,15 @@ func (e *Engine) mutLink(mctx agentquery.MutationContext[model.Element]) (any, e
 func (e *Engine) mutUnlink(mctx agentquery.MutationContext[model.Element]) (any, error) {
 	id := mutID(mctx)
 	blocker := mctx.ArgMap["blocked_by"]
+	if strings.TrimSpace(blocker) == "" {
+		return nil, e.recordMut(0, model.NewError(model.CodeInvalidRequest, "blocked_by cannot be empty"))
+	}
 	if mctx.DryRun {
-		rev, err := e.checkDryRunCAS(e.curCtx)
+		dry, rev, err := e.dryRunEngine(e.curCtx)
 		if err != nil {
 			return nil, e.recordMut(0, err)
 		}
-		if _, _, err := e.provider.Get(e.curCtx, id); err != nil {
+		if _, _, err := dry.Unlink(e.curCtx, id, blocker, nil); err != nil {
 			return nil, e.recordMut(0, err)
 		}
 		return map[string]any{"dry_run": true, "action": "unlink", "id": strings.ToUpper(id), "blocked_by": strings.ToUpper(blocker), "revision": rev}, nil
@@ -1199,11 +1321,11 @@ func (e *Engine) mutNote(mctx agentquery.MutationContext[model.Element]) (any, e
 		author = e.defaultAuthor
 	}
 	if mctx.DryRun {
-		rev, err := e.checkDryRunCAS(e.curCtx)
+		dry, rev, err := e.dryRunEngine(e.curCtx)
 		if err != nil {
 			return nil, e.recordMut(0, err)
 		}
-		if _, _, err := e.provider.Get(e.curCtx, id); err != nil {
+		if _, _, err := dry.AddNote(e.curCtx, id, author, text, nil); err != nil {
 			return nil, e.recordMut(0, err)
 		}
 		return map[string]any{"dry_run": true, "action": "note", "id": strings.ToUpper(id), "author": author, "revision": rev}, nil
@@ -1236,11 +1358,11 @@ func (e *Engine) mutCheck(mctx agentquery.MutationContext[model.Element]) (any, 
 		action.Index = idx
 	}
 	if mctx.DryRun {
-		rev, err := e.checkDryRunCAS(e.curCtx)
+		dry, rev, err := e.dryRunEngine(e.curCtx)
 		if err != nil {
 			return nil, e.recordMut(0, err)
 		}
-		if _, _, err := e.provider.Get(e.curCtx, id); err != nil {
+		if _, _, err := dry.ChecklistOp(e.curCtx, id, action, nil); err != nil {
 			return nil, e.recordMut(0, err)
 		}
 		return map[string]any{"dry_run": true, "action": "check", "id": strings.ToUpper(id), "op": op, "revision": rev}, nil
@@ -1256,11 +1378,11 @@ func (e *Engine) mutCheck(mctx agentquery.MutationContext[model.Element]) (any, 
 func (e *Engine) mutDelete(mctx agentquery.MutationContext[model.Element]) (any, error) {
 	id := mutID(mctx)
 	if mctx.DryRun {
-		rev, err := e.checkDryRunCAS(e.curCtx)
+		dry, rev, err := e.dryRunEngine(e.curCtx)
 		if err != nil {
 			return nil, e.recordMut(0, err)
 		}
-		if _, _, err := e.provider.Get(e.curCtx, id); err != nil {
+		if _, err := dry.Delete(e.curCtx, id, nil); err != nil {
 			return nil, e.recordMut(0, err)
 		}
 		return map[string]any{"dry_run": true, "action": "delete", "id": strings.ToUpper(id), "revision": rev}, nil
@@ -1280,11 +1402,11 @@ func (e *Engine) mutRemoveResource(mctx agentquery.MutationContext[model.Element
 		return nil, e.recordMut(0, err)
 	}
 	if mctx.DryRun {
-		rev, err := e.checkDryRunCAS(e.curCtx)
+		dry, rev, err := e.dryRunEngine(e.curCtx)
 		if err != nil {
 			return nil, e.recordMut(0, err)
 		}
-		if _, _, err := e.provider.Get(e.curCtx, id); err != nil {
+		if _, err := dry.RemoveResource(e.curCtx, id, name, nil); err != nil {
 			return nil, e.recordMut(0, err)
 		}
 		return map[string]any{"dry_run": true, "action": "remove_resource", "id": strings.ToUpper(id), "name": name, "revision": rev}, nil

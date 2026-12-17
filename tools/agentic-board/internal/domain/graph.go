@@ -62,12 +62,27 @@ func (g *graph) validParent(el *model.Element) bool {
 	return p != nil && model.AllowedParent(el.Type, p.Type)
 }
 
-// Call after checking parent types. The allowed type hierarchy bounds the walk.
+// Nil-safe and cycle-bounded parent ancestry walk (safe even on damaged boards).
 func (g *graph) ancestor(id, ancestor string) bool {
-	for p := g.nodes[id].ParentID; p != ""; p = g.nodes[key(p)].ParentID {
-		if key(p) == ancestor {
+	cur := g.nodes[key(id)]
+	if cur == nil {
+		return false
+	}
+	want := key(ancestor)
+	visited := map[string]bool{key(id): true}
+	for p := key(cur.ParentID); p != ""; {
+		if p == want {
 			return true
 		}
+		if visited[p] {
+			return false
+		}
+		visited[p] = true
+		parent := g.nodes[p]
+		if parent == nil {
+			return false
+		}
+		p = key(parent.ParentID)
 	}
 	return false
 }
@@ -280,10 +295,32 @@ func (g *graph) plan(opts model.PlanOptions) (model.Plan, error) {
 		Problems:     g.problems(scope),
 	}
 	p.Usable = len(p.Cycles) == 0 && len(p.Problems) == 0
+	// Exclude all global SCC cycle members AND their transitive dependents from
+	// scheduled phases and critical path, even when a cycle crosses scope bounds.
+	unschedulable := map[string]bool{}
+	var q []string
+	for _, c := range p.Cycles {
+		for _, m := range c.Members {
+			if !unschedulable[m] {
+				unschedulable[m] = true
+				q = append(q, m)
+			}
+		}
+	}
+	for len(q) > 0 {
+		n := q[0]
+		q = q[1:]
+		for _, dep := range g.dependents[n] {
+			if !unschedulable[dep] {
+				unschedulable[dep] = true
+				q = append(q, dep)
+			}
+		}
+	}
 	degree := map[string]int{}
 	for _, id := range g.ids {
 		el := g.nodes[id]
-		if !scope[id] || (opts.Active && model.IsTerminal(el.Status)) {
+		if !scope[id] || unschedulable[id] || (opts.Active && model.IsTerminal(el.Status)) {
 			continue
 		}
 		// Pure container nodes (epic/story with children and no explicit dependency edges)

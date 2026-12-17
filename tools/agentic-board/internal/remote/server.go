@@ -290,14 +290,23 @@ func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project
 			writeMethodNotAllowed(w, r, "GET")
 			return
 		}
-		params := r.URL.Query()
+		params, err := parseStrictQuery(r.URL.RawQuery)
+		if err != nil {
+			writeError(w, r, err)
+			return
+		}
 		active, err := boolParam(params, "active")
 		if err != nil {
 			writeError(w, r, err)
 			return
 		}
+		scope := params.Get("scope")
+		if scope != "" && !model.ValidElementID(scope) {
+			writeError(w, r, invalid("invalid scope element ID"))
+			return
+		}
 		s.withProject(w, r, project, func(p model.DataProvider) error {
-			plan, rev, err := p.Plan(r.Context(), model.PlanOptions{ScopeID: params.Get("scope"), Active: active != nil && *active})
+			plan, rev, err := p.Plan(r.Context(), model.PlanOptions{ScopeID: scope, Active: active != nil && *active})
 			if err != nil {
 				return err
 			}
@@ -314,16 +323,25 @@ func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project
 			writeMethodNotAllowed(w, r, "GET")
 			return
 		}
-		params := r.URL.Query()
+		params, err := parseStrictQuery(r.URL.RawQuery)
+		if err != nil {
+			writeError(w, r, err)
+			return
+		}
 		assigned, err := boolParam(params, "include_assigned")
 		if err != nil {
 			writeError(w, r, err)
 			return
 		}
+		fType := params.Get("type")
+		if fType != "" && !model.ValidType(fType) {
+			writeError(w, r, invalid("invalid type filter"))
+			return
+		}
 		s.withProject(w, r, project, func(p model.DataProvider) error {
 			items, rev, err := p.Frontier(r.Context(), model.FrontierOptions{
 				IncludeAssigned: assigned != nil && *assigned,
-				Type:            params.Get("type"),
+				Type:            fType,
 				Repo:            params.Get("repo"),
 			})
 			if err != nil {
@@ -366,7 +384,7 @@ func (s *Server) dispatchProject(w http.ResponseWriter, r *http.Request, project
 				return err
 			}
 			w.Header().Set("ETag", revisionTag(snap.Revision))
-			writeJSON(w, r, http.StatusOK, snap)
+			writeJSONExact(w, r, http.StatusOK, snap)
 			return nil
 		})
 	case "import":
@@ -406,16 +424,30 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 	if len(rest) == 0 {
 		switch r.Method {
 		case http.MethodGet:
-			params := r.URL.Query()
+			params, err := parseStrictQuery(r.URL.RawQuery)
+			if err != nil {
+				writeError(w, r, err)
+				return
+			}
 			blocked, err := boolParam(params, "blocked")
 			if err != nil {
 				writeError(w, r, err)
 				return
 			}
+			fType := params.Get("type")
+			if fType != "" && !model.ValidType(fType) {
+				writeError(w, r, invalid("invalid type filter"))
+				return
+			}
+			fStatus := params.Get("status")
+			if fStatus != "" && !model.ValidStatus(fStatus) {
+				writeError(w, r, invalid("invalid status filter"))
+				return
+			}
 			s.withProject(w, r, project, func(p model.DataProvider) error {
 				items, rev, err := p.List(r.Context(), model.ListFilter{
-					Type:     params.Get("type"),
-					Status:   params.Get("status"),
+					Type:     fType,
+					Status:   fStatus,
 					ParentID: params.Get("parent"),
 					Repo:     params.Get("repo"),
 					Assignee: params.Get("assignee"),
@@ -457,6 +489,10 @@ func (s *Server) dispatchElements(w http.ResponseWriter, r *http.Request, projec
 	}
 
 	id := rest[0]
+	if !model.ValidElementID(id) {
+		writeError(w, r, invalid("invalid element ID"))
+		return
+	}
 	if len(rest) == 1 {
 		switch r.Method {
 		case http.MethodGet:
@@ -751,8 +787,20 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
+	if err := r.Context().Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeError(w, r, model.NewError(model.CodeUnavailable, "request timed out"))
+			return
+		}
+		writeError(w, r, err)
+		return
+	}
 	p, err := s.opts.OpenProject(r.Context(), in.Project, true)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeError(w, r, model.NewError(model.CodeUnavailable, "request timed out waiting for board"))
+			return
+		}
 		writeError(w, r, err)
 		return
 	}
@@ -787,25 +835,13 @@ func (s *Server) handlePutResource(w http.ResponseWriter, r *http.Request, proje
 		}
 		content = bytes.NewReader(body)
 	case in.Kind == model.ResourceKindLink || (in.Kind == "" && media == "application/json"):
-		if media == "application/json" || bytes.HasPrefix(bytes.TrimSpace(body), []byte("{")) {
-			if err := model.DecodeStrictJSONObject(body, &in, nil); err != nil {
-				writeError(w, r, err)
-				return
-			}
-			if in.Name != name || (in.Kind != "" && in.Kind != model.ResourceKindLink) {
-				writeError(w, r, model.NewError(model.CodeInvalidResource, "resource input conflicts with request"))
-				return
-			}
-		} else {
-			uriVal, err := decodeEscapedHeader(r.Header, resourceURI)
-			if err != nil {
-				writeError(w, r, err)
-				return
-			}
-			in.URI = uriVal
-			if in.URI == "" {
-				in.URI = string(body)
-			}
+		if err := model.DecodeStrictJSONObject(body, &in, nil); err != nil {
+			writeError(w, r, err)
+			return
+		}
+		if in.Name != name || (in.Kind != "" && in.Kind != model.ResourceKindLink) {
+			writeError(w, r, model.NewError(model.CodeInvalidResource, "resource input conflicts with request"))
+			return
 		}
 		in.Kind = model.ResourceKindLink
 		if err := model.ValidateResourceDescription(in.Description); err != nil {
@@ -871,6 +907,14 @@ func (s *Server) handleGetResource(w http.ResponseWriter, r *http.Request, proje
 }
 
 func (s *Server) withProject(w http.ResponseWriter, r *http.Request, project string, fn func(model.DataProvider) error) {
+	if err := r.Context().Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeError(w, r, model.NewError(model.CodeUnavailable, "request timed out"))
+			return
+		}
+		writeError(w, r, err)
+		return
+	}
 	p, err := s.opts.OpenProject(r.Context(), project, false)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -890,6 +934,17 @@ func (s *Server) withProject(w http.ResponseWriter, r *http.Request, project str
 	}
 }
 
+func parseStrictQuery(raw string) (url.Values, error) {
+	if raw == "" {
+		return url.Values{}, nil
+	}
+	values, err := url.ParseQuery(raw)
+	if err != nil {
+		return nil, invalid("malformed query string")
+	}
+	return values, nil
+}
+
 func prepareBody(w http.ResponseWriter, r *http.Request, limit int64) (*model.Revision, []byte, error) {
 	var (
 		expected *model.Revision
@@ -904,6 +959,12 @@ func prepareBody(w http.ResponseWriter, r *http.Request, limit int64) (*model.Re
 	if r.Body == nil || r.Body == http.NoBody {
 		return expected, nil, nil
 	}
+	// Apply the shared per-request budget deadline directly to actual body reads
+	// so slow body delivery cannot consume WriteTimeout headroom.
+	if deadline, ok := r.Context().Deadline(); ok {
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(deadline)
+	}
 	reader := http.MaxBytesReader(w, r.Body, limit)
 	defer reader.Close()
 	body, err := io.ReadAll(reader)
@@ -912,7 +973,11 @@ func prepareBody(w http.ResponseWriter, r *http.Request, limit int64) (*model.Re
 		return nil, nil, model.NewError(model.CodePayloadTooLarge, "request body exceeds size limit")
 	}
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+			return nil, nil, model.NewError(model.CodeUnavailable, "timed out reading request body")
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
 			return nil, nil, model.NewError(model.CodeUnavailable, "timed out reading request body")
 		}
 		return nil, nil, invalid("could not read request body")

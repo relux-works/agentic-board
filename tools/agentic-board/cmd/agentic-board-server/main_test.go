@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/relux-works/agentic-board/internal/localfs"
@@ -62,6 +63,25 @@ func TestParseArgsPresenceSecretSafeHelpAndPositionalRefusal(t *testing.T) {
 	cfg, code = parseArgs([]string{"--data-dir", "/tmp/d", "--unix-socket", "/tmp/s.sock"}, mapEnv(nil), &errOut)
 	if code != -1 || cfg.listen != "" || cfg.unixSocket != "/tmp/s.sock" {
 		t.Fatalf("unix-only cfg=%+v code=%d", cfg, code)
+	}
+
+	// Explicitly empty non-token env vars MUST exit 2 instead of falling back to defaults.
+	for _, envCase := range []map[string]string{
+		{"AGENTIC_BOARD_DATA_DIR": ""},
+		{"AGENTIC_BOARD_DATA_DIR": "/tmp/d", "AGENTIC_BOARD_LISTEN": ""},
+		{"AGENTIC_BOARD_DATA_DIR": "/tmp/d", "AGENTIC_BOARD_UNIX_SOCKET": ""},
+	} {
+		errOut.Reset()
+		if _, code := parseArgs(nil, mapEnv(envCase), &errOut); code != 2 {
+			t.Fatalf("empty env %v exit = %d, want 2", envCase, code)
+		}
+	}
+
+	// Whitespace-only AGENTIC_BOARD_TOKEN MUST be preserved through parseArgs so server token validation rejects it!
+	errOut.Reset()
+	cfg, code = parseArgs([]string{"--data-dir", "/tmp/d"}, mapEnv(map[string]string{"AGENTIC_BOARD_TOKEN": "   "}), &errOut)
+	if code != -1 || cfg.token != "   " {
+		t.Fatalf("whitespace env token lost: cfg=%+v code=%d", cfg, code)
 	}
 }
 
@@ -127,6 +147,52 @@ func TestStorePoolContainmentSymlinkAndManifestIdentity(t *testing.T) {
 			t.Fatalf("symlink project escaped appeared in listProjects: %v", projects)
 		}
 	}
+
+	// Warmed cached store MUST detect an on-disk manifest project swap on subsequent reads!
+	cached, err := pool.openProject(ctx, "alpha", false)
+	if err != nil {
+		t.Fatalf("open cached alpha: %v", err)
+	}
+	if _, err := cached.Info(ctx); err != nil {
+		t.Fatalf("initial alpha Info: %v", err)
+	}
+	manifestPath := filepath.Join(dataDir, "alpha", "board.json")
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	swapped := strings.Replace(string(raw), `"project":"alpha"`, `"project":"swapped"`, 1)
+	if err := os.WriteFile(manifestPath, []byte(swapped), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cached.Info(ctx); !errors.Is(err, model.ErrStorageError) {
+		t.Fatalf("cached store did not detect manifest project swap: %v", err)
+	}
+
+	// Concurrent create + readers on the same project MUST preserve creation success (no spurious already_exists).
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	createErr := make(chan error, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, err := pool.openProject(ctx, "raceproj", true)
+		createErr <- err
+	}()
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _ = pool.openProject(ctx, "raceproj", false)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if err := <-createErr; err != nil {
+		t.Fatalf("concurrent create raced with readers and failed: %v", err)
+	}
 }
 
 // --- Targeted Mutation Gate Tests ---
@@ -149,8 +215,11 @@ func TestMutKill_ServerCLI_SymlinkProjectDir(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(dataDir, "linkproj")); err != nil {
 		t.Fatal(err)
 	}
+	if err := pool.checkProjectDirSafe("linkproj", false); !errors.Is(err, model.ErrStorageError) {
+		t.Fatalf("MUTATION_KILL:servercli-symlink-project expected ErrStorageError from checkProjectDirSafe, got %v", err)
+	}
 	if _, err := pool.openProject(context.Background(), "linkproj", false); !errors.Is(err, model.ErrStorageError) {
-		t.Fatalf("MUTATION_KILL:servercli-symlink-project expected ErrStorageError, got %v", err)
+		t.Fatalf("MUTATION_KILL:servercli-symlink-project expected ErrStorageError from openProject, got %v", err)
 	}
 }
 

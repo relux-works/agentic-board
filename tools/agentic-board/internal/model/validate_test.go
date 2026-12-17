@@ -134,6 +134,48 @@ func TestValidationAndStrictJSON(t *testing.T) {
 	if len(okDst.Blobs) != 2 {
 		t.Fatalf("unexpected blobs: %+v", okDst.Blobs)
 	}
+	// Unicode case-folding struct keys (e.g. U+017F Latin small letter long s 'ſ' folding to 's') MUST be rejected!
+	var statusDst struct {
+		Status string `json:"status"`
+	}
+	for _, badUni := range []string{
+		`{"statu` + "\u017f" + `":"done"}`,
+		`{"status":"open","statu` + "\u017f" + `":"done"}`,
+	} {
+		if err := DecodeStrictJSONObject([]byte(badUni), &statusDst, nil); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("DecodeStrictJSONObject(%q) = %v, want ErrInvalidRequest", badUni, err)
+		}
+	}
+
+	// ValidateBoardStateStructure enforces checklist, note, and single-line structural invariants matching Import.
+	validState := func() *BoardState {
+		return &BoardState{
+			Project:       "demo",
+			SchemaVersion: SchemaVersion,
+			Counters:      map[string]uint64{"task": 1},
+			Elements: []Element{{
+				ID: "TASK-001", Type: TypeTask, Title: "ok", Status: StatusOpen, Priority: PriorityMedium,
+			}},
+		}
+	}
+	if err := ValidateBoardStateStructure(validState()); err != nil {
+		t.Fatalf("valid state failed: %v", err)
+	}
+	for name, mutate := range map[string]func(*BoardState){
+		"empty-checklist": func(s *BoardState) { s.Elements[0].Checklist = []ChecklistItem{{Text: "   "}} },
+		"empty-note":      func(s *BoardState) { s.Elements[0].Notes = []Note{{ID: "N-1", Author: "a", Text: " \t "}} },
+		"multiline-title": func(s *BoardState) { s.Elements[0].Title = "line1\nline2" },
+		"multiline-label": func(s *BoardState) { s.Elements[0].Labels = []string{"bad\nlabel"} },
+		"multiline-author": func(s *BoardState) {
+			s.Elements[0].Notes = []Note{{ID: "N-1", Author: "bad\nauthor", Text: "ok"}}
+		},
+	} {
+		st := validState()
+		mutate(st)
+		if err := ValidateBoardStateStructure(st); !errors.Is(err, ErrStorageError) {
+			t.Fatalf("ValidateBoardStateStructure(%s) = %v, want ErrStorageError", name, err)
+		}
+	}
 }
 
 // Dedicated single-purpose mutation kill tests with unique MUTATION_KILL markers.
@@ -164,19 +206,33 @@ func TestMutKill_Model_LinkURISchemeSmuggling(t *testing.T) {
 
 func TestMutKill_Model_StrictJSONCaseFold(t *testing.T) {
 	var dst struct {
-		Elements []string `json:"elements"`
+		Status string `json:"status"`
 	}
-	if err := DecodeStrictJSONObject([]byte(`{"Elements":["a"]}`), &dst, nil); !errors.Is(err, ErrInvalidRequest) {
+	if err := DecodeStrictJSONObject([]byte(`{"Status":"open"}`), &dst, nil); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("MUTATION_KILL:model-strict-json-casefold non-canonical uppercase key must be rejected, got %v", err)
 	}
-	if err := DecodeStrictJSONObject([]byte(`{"elements":["a"],"Elements":[]}`), &dst, nil); !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("MUTATION_KILL:model-strict-json-casefold case-folded duplicate key must be rejected, got %v", err)
+	if err := DecodeStrictJSONObject([]byte(`{"statu`+"\u017f"+`":"done"}`), &dst, nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("MUTATION_KILL:model-strict-json-casefold unicode-folded key must be rejected, got %v", err)
 	}
 }
 
 func TestMutKill_Model_ExitCodeConflict(t *testing.T) {
 	if code := ExitCode(NewError(CodeRevisionConflict, "stale")); code != 4 {
 		t.Fatalf("MUTATION_KILL:model-exit-code-conflict got %d, want 4", code)
+	}
+}
+
+func TestMutKill_Model_ManifestSchemaVersion(t *testing.T) {
+	s := &BoardState{Project: "demo", SchemaVersion: SchemaVersion + 1, Counters: map[string]uint64{}, Elements: []Element{}}
+	if err := ValidateBoardStateStructure(s); !errors.Is(err, ErrStorageError) {
+		t.Fatalf("MUTATION_KILL:model-manifest-schema-version unsupported schema version accepted: %v", err)
+	}
+}
+
+func TestMutKill_Model_ManifestRequiredCollections(t *testing.T) {
+	s := &BoardState{Project: "demo", SchemaVersion: SchemaVersion, Counters: nil, Elements: nil}
+	if err := ValidateBoardStateStructure(s); !errors.Is(err, ErrStorageError) {
+		t.Fatalf("MUTATION_KILL:model-manifest-required-collections nil collections accepted: %v", err)
 	}
 }
 
@@ -194,7 +250,7 @@ func FuzzValidateElementID(f *testing.F) {
 }
 
 func FuzzValidateResourceName(f *testing.F) {
-	for _, seed := range []string{"", "a", "docs/api.md", "../escape", " lead", "a//b", "a/./b", "a\\b", "x\x00y"} {
+	for _, seed := range []string{"", "a", "docs/api.md", "../escape", " lead", "a//b", "a/./b", "a\\b", "x\x00y", strings.Repeat("a", 256)} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, name string) {
@@ -210,7 +266,7 @@ func FuzzValidateResourceName(f *testing.F) {
 }
 
 func FuzzValidateLinkURI(f *testing.F) {
-	for _, seed := range []string{"", "https://example.com/a", "http://127.0.0.1", "file:///tmp/a", "file://", "javascript:alert(1)", "docs/spec.md", "../escape", " a "} {
+	for _, seed := range []string{"", "https://example.com/a", "http://127.0.0.1", "file:///tmp/a", "file://", "javascript:alert(1)", "docs/spec.md", "../escape", " a ", strings.Repeat("a", 2049)} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, raw string) {

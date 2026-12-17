@@ -125,7 +125,26 @@ func writeJSON(w http.ResponseWriter, r *http.Request, status int, value any) {
 	if r != nil && r.Method == http.MethodHead {
 		return
 	}
-	_ = json.NewEncoder(w).Encode(value)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(value)
+}
+
+// writeJSONExact writes canonical compact JSON without a trailing newline so
+// exact-cap 32 MiB snapshot exports round-trip within MaxSnapshotBytes.
+func writeJSONExact(w http.ResponseWriter, r *http.Request, status int, value any) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		writeError(w, r, model.NewError(model.CodeStorageError, "encode response"))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(status)
+	if r != nil && r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write(data)
 }
 
 func writeError(w http.ResponseWriter, r *http.Request, err error) {

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"strings"
 )
 
 // DecodeStrictJSONObject validates that data encodes exactly one JSON object
@@ -50,6 +49,19 @@ func validateJSONObjectKeys(data []byte, caseSensitiveMaps map[string]bool) erro
 	return nil
 }
 
+func isCanonicalStructKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 func walkObject(dec *json.Decoder, isRoot, caseSensitive bool, depth int, caseSensitiveMaps map[string]bool) error {
 	if depth > maxJSONDepth {
 		return NewError(CodeInvalidRequest, "JSON nesting exceeds maximum depth")
@@ -70,14 +82,13 @@ func walkObject(dec *json.Decoder, isRoot, caseSensitive bool, depth int, caseSe
 			}
 			seen[key] = true
 		} else {
-			lower := strings.ToLower(key)
-			if key != lower {
+			if !isCanonicalStructKey(key) {
 				return NewError(CodeInvalidRequest, "non-canonical JSON field name: "+key)
 			}
-			if seen[lower] {
+			if seen[key] {
 				return NewError(CodeInvalidRequest, "duplicate JSON field: "+key)
 			}
-			seen[lower] = true
+			seen[key] = true
 		}
 		childCaseSensitive := isRoot && caseSensitiveMaps[key]
 		if err := walkValue(dec, childCaseSensitive, depth+1, caseSensitiveMaps); err != nil {

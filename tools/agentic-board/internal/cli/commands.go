@@ -37,6 +37,9 @@ func (s *commandRun) validate() error {
 		if p := f.valuePtr("parent"); p != nil && strings.TrimSpace(*p) == "" {
 			return invalid("--parent must not be empty")
 		}
+		if _, err := f.csvStrict("blocked-by"); err != nil {
+			return err
+		}
 	case "list":
 		if err := checkChoice(f.valuePtr("type"), "type", model.ValidType); err != nil {
 			return err
@@ -364,7 +367,7 @@ func (s *commandRun) execute(ctx context.Context, p model.DataProvider) error {
 }
 
 func (s *commandRun) show(ctx context.Context, p model.DataProvider) error {
-	for attempt := range 2 {
+	for range 3 {
 		el, rev, err := p.Get(ctx, s.args[0])
 		if err != nil {
 			return err
@@ -376,21 +379,25 @@ func (s *commandRun) show(ctx context.Context, p model.DataProvider) error {
 		if err != nil {
 			return err
 		}
-		if listRev == rev || attempt == 1 {
+		if listRev == rev {
 			return s.showWithChildren(el, rev, children)
 		}
 	}
-	return nil
+	return model.NewError(model.CodeUnavailable, "board revision changed while loading element children; retry")
 }
 
 func (s *commandRun) add(ctx context.Context, p model.DataProvider) error {
 	kind, title := s.args[0], s.args[1]
 	f := s.flags
+	blockedBy, err := f.csvStrict("blocked-by")
+	if err != nil {
+		return err
+	}
 	return s.element(p.Create(ctx, model.CreateInput{
 		Type: kind, Title: title, ParentID: f.value("parent"),
 		Description: f.value("desc"), AcceptanceCriteria: f.value("ac"),
 		Priority: f.value("priority"), Repo: f.value("repo"),
-		Labels: model.NormalizeLabels(f.csv("label")), BlockedBy: f.csv("blocked-by"),
+		Labels: model.NormalizeLabels(f.csv("label")), BlockedBy: blockedBy,
 		Checklist: f["check"],
 	}, s.expected))
 }
@@ -508,10 +515,10 @@ func (s *commandRun) export(ctx context.Context, p model.DataProvider) error {
 	}
 	dest := s.args[0]
 	if dest == "-" {
-		return writeJSON(s.Out, snapshot)
+		return writeJSONExact(s.Out, snapshot)
 	}
 	if err := writeFile(s.localPath(dest), func(file *os.File) error {
-		return writeJSON(file, snapshot)
+		return writeJSONExact(file, snapshot)
 	}); err != nil {
 		return err
 	}

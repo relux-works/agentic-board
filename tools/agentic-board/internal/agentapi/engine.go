@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/relux-works/agentic-board/internal/domain"
 	"github.com/relux-works/agentic-board/internal/model"
 	"github.com/relux-works/skill-agent-facing-api/agentquery"
 )
@@ -49,6 +50,8 @@ type Engine struct {
 	curReadErr     error
 	curMutErr      error
 	curMutRev      model.Revision
+	curDryEngine   *domain.Engine
+	curDryBaseRev  model.Revision
 	defaultAuthor  string
 }
 
@@ -504,6 +507,8 @@ func (e *Engine) Mutate(ctx context.Context, input string, opts MutateOptions) (
 	e.curItems = nil
 	e.curRev = 0
 	e.curItemsLoaded = false
+	e.curDryEngine = nil
+	e.curDryBaseRev = 0
 	e.defaultAuthor = opts.DefaultAuthor
 
 	var currentExpected *model.Revision

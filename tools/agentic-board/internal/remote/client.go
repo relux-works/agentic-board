@@ -122,6 +122,14 @@ func normalizeErrorDetails(me *model.Error) {
 			me.Details["blocking_ids"] = strIDs
 		}
 	}
+	if rawCycles, ok := me.Details["cycles"]; ok {
+		if b, err := json.Marshal(rawCycles); err == nil {
+			var cycles []model.Cycle
+			if json.Unmarshal(b, &cycles) == nil {
+				me.Details["cycles"] = cycles
+			}
+		}
+	}
 }
 
 // Absolute routes address the server. Relative routes address the selected project.
@@ -164,13 +172,19 @@ func (c *Client) send(ctx context.Context, method, route string, body io.Reader,
 		normalizeErrorDetails(envelope.Error)
 		return nil, envelope.Error
 	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	return nil, model.NewError(model.CodeTransportError, "unexpected HTTP response: "+resp.Status)
 }
 
-func readJSONBounded(resp *http.Response, limit int64, out any) error {
+func readJSONBounded(ctx context.Context, resp *http.Response, limit int64, out any) error {
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return model.NewError(model.CodeTransportError, err.Error())
 	}
 	if int64(len(data)) > limit {
@@ -197,7 +211,7 @@ func (c *Client) jsonCall(ctx context.Context, method, route string, input any, 
 	if err != nil {
 		return err
 	}
-	return readJSONBounded(resp, respLimit, out)
+	return readJSONBounded(ctx, resp, respLimit, out)
 }
 
 func (c *Client) ServerVersion(ctx context.Context) (model.ServerVersion, error) {
@@ -415,7 +429,7 @@ func (c *Client) AttachResource(ctx context.Context, id string, in model.Resourc
 		if sendErr != nil {
 			return model.Resource{}, 0, sendErr
 		}
-		if err := readJSONBounded(resp, model.MaxJSONBytes, &out); err != nil {
+		if err := readJSONBounded(ctx, resp, model.MaxJSONBytes, &out); err != nil {
 			return model.Resource{}, 0, err
 		}
 	default:

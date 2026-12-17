@@ -43,8 +43,8 @@ func resourceIndex(el *model.Element, name string) int {
 }
 
 func (e *Engine) AttachResource(ctx context.Context, id string, in model.ResourceInput, content io.Reader, expected *model.Revision) (model.Resource, model.Revision, error) {
-	if strings.TrimSpace(id) == "" {
-		return model.Resource{}, 0, invalid("element ID required")
+	if !model.ValidElementID(id) {
+		return model.Resource{}, 0, invalid("invalid element ID")
 	}
 	if err := model.ValidateResourceName(in.Name); err != nil {
 		return model.Resource{}, 0, err
@@ -108,8 +108,8 @@ func (e *Engine) ListResources(ctx context.Context, id string) ([]model.Resource
 }
 
 func (e *Engine) ReadResource(ctx context.Context, id, name string) (model.Resource, io.ReadCloser, model.Revision, error) {
-	if strings.TrimSpace(id) == "" {
-		return model.Resource{}, nil, 0, invalid("element ID required")
+	if !model.ValidElementID(id) {
+		return model.Resource{}, nil, 0, invalid("invalid element ID")
 	}
 	if err := model.ValidateResourceName(name); err != nil {
 		return model.Resource{}, nil, 0, err
@@ -151,8 +151,8 @@ func (e *Engine) ReadResource(ctx context.Context, id, name string) (model.Resou
 }
 
 func (e *Engine) RemoveResource(ctx context.Context, id, name string, expected *model.Revision) (model.Revision, error) {
-	if strings.TrimSpace(id) == "" {
-		return 0, invalid("element ID required")
+	if !model.ValidElementID(id) {
+		return 0, invalid("invalid element ID")
 	}
 	if err := model.ValidateResourceName(name); err != nil {
 		return 0, err
@@ -276,12 +276,15 @@ func ValidateSnapshot(snap model.Snapshot) (model.BoardState, map[string][]byte,
 
 	for i, src := range snap.Elements {
 		el := cloneElement(src)
-		el.ID = key(el.ID)
-		el.ParentID = key(el.ParentID)
 		prefix, ordinal, canonical := model.ParseCanonicalElementID(el.ID)
 		if ids[el.ID] || !canonical || !model.ValidType(el.Type) || prefix != key(el.Type) ||
 			strings.TrimSpace(el.Title) == "" || !model.ValidStatus(el.Status) || !model.ValidPriority(el.Priority) {
 			return model.BoardState{}, nil, invalid("invalid or duplicate element: " + el.ID)
+		}
+		if el.ParentID != "" {
+			if _, _, ok := model.ParseCanonicalElementID(el.ParentID); !ok {
+				return model.BoardState{}, nil, invalid("non-canonical parent ID: " + el.ParentID)
+			}
 		}
 		if err := validateSingleLines(
 			[2]string{"title", el.Title},
@@ -300,13 +303,15 @@ func ValidateSnapshot(snap model.Snapshot) (model.BoardState, map[string][]byte,
 				return model.BoardState{}, nil, invalid("empty checklist item in snapshot")
 			}
 		}
-		for _, n := range el.Notes {
+		for j := range el.Notes {
+			n := &el.Notes[j]
 			if strings.TrimSpace(n.Text) == "" {
 				return model.BoardState{}, nil, invalid("empty note text in snapshot")
 			}
 			if err := model.ValidateSingleLine("note_author", n.Author); err != nil {
 				return model.BoardState{}, nil, err
 			}
+			n.CreatedAt = n.CreatedAt.UTC().Round(0)
 		}
 		ids[el.ID] = true
 		if ordinal > s.Counters[el.Type] {
