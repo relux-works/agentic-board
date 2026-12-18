@@ -55,7 +55,7 @@ The [skill](SKILL.md) describes the Lead's role and worktree workflow.
 ## Build and verify
 
 Use Go 1.25.5+ (stdlib-first; the only external module is the first-party
-`github.com/relux-works/skill-agent-facing-api/agentquery v1.8.0` root package,
+`github.com/relux-works/agentic-query/go` `v0.1.0` `agentquery` package,
 which imports only the Go standard library). On the build host, run:
 
 - `make build` — compile `bin/agentic-board` and `bin/agentic-board-server` (`-mod=readonly`)
@@ -64,4 +64,4 @@ which imports only the Go standard library). On the build host, run:
 - `make fuzz` — bounded native Go fuzzers across domain, storage, wire, DSL, and CLI boundaries
 - `make mutate` — targeted native Go mutation gate (100% mutant kill-rate)
 - `make skill-check` — validate Haligward schema-9 skill packaging
-- `make spec-sync` — synchronize project specifications from an Axiloom board
+- `make spec-sync` — synchronize project specifications via configured `SPEC_SYNC_CMD`

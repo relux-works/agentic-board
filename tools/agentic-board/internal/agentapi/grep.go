@@ -14,7 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/relux-works/agentic-board/internal/model"
-	"github.com/relux-works/skill-agent-facing-api/agentquery"
+	"github.com/relux-works/agentic-query/go/agentquery"
 )
 
 const (

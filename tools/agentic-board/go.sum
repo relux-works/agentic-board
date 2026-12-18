@@ -1,2 +1,2 @@
-github.com/relux-works/skill-agent-facing-api/agentquery v1.8.0 h1:LhvvTjJJnopRc4mL0erKvyWuVXwyhsCuvMBYXAqW0CA=
-github.com/relux-works/skill-agent-facing-api/agentquery v1.8.0/go.mod h1:YiUimHEsydnUF/cPn0XKGh258JcjSaqm2VTIDEhiIUc=
+github.com/relux-works/agentic-query/go v0.1.0 h1:otBeN0+55NbNJ+yiC4BB8c32WruchVEsJsnF92Z5mCY=
+github.com/relux-works/agentic-query/go v0.1.0/go.mod h1:hSSG+3jIBcFG0A0lBQvOrS+/7PvRcN2OoIGmChHGpEA=

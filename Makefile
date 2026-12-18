@@ -1,6 +1,6 @@
 GO ?= go
 HALIGWARD ?= haligward
-AXILOOM ?= axiloom
+-include Makefile.local
 MODULE := tools/agentic-board
 BUILD_DIR ?= bin
 FUZZTIME ?= 15s
@@ -37,4 +37,9 @@ skill-check:
 	$(HALIGWARD) skill check .
 
 spec-sync:
-	$(AXILOOM) spec sync --commit
+ifeq ($(strip $(SPEC_SYNC_CMD)),)
+	@echo "error: SPEC_SYNC_CMD is not set (define in environment or gitignored Makefile.local)" >&2
+	@exit 2
+else
+	@$(SPEC_SYNC_CMD)
+endif

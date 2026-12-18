@@ -10,7 +10,7 @@ import (
 
 	"github.com/relux-works/agentic-board/internal/agentapi"
 	"github.com/relux-works/agentic-board/internal/model"
-	"github.com/relux-works/skill-agent-facing-api/agentquery"
+	"github.com/relux-works/agentic-query/go/agentquery"
 )
 
 func (s *commandRun) validate() error {

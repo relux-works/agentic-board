@@ -23,7 +23,7 @@ import (
 	"github.com/relux-works/agentic-board/internal/localfs"
 	"github.com/relux-works/agentic-board/internal/model"
 	"github.com/relux-works/agentic-board/internal/remote"
-	"github.com/relux-works/skill-agent-facing-api/agentquery"
+	"github.com/relux-works/agentic-query/go/agentquery"
 )
 
 type backendFactory func(t *testing.T, project string) model.DataProvider
@@ -957,7 +957,7 @@ func TestPackagingManifestSchema9AndDependencyHygiene(t *testing.T) {
 		t.Fatalf("commands = %+v, want %+v", manifest.Commands, wantCommands)
 	}
 
-	// 2. Validate exact go.mod module, Go version, single first-party agentquery v1.8.0 dep, and runtime-import allowlist.
+	// 2. Validate exact go.mod module, Go version, single first-party agentic-query/go v0.1.0 dep, and runtime-import allowlist.
 	modDir := filepath.Join(repoRoot, "tools", "agentic-board")
 	rawMod, err := os.ReadFile(filepath.Join(modDir, "go.mod"))
 	if err != nil {
@@ -985,7 +985,7 @@ func TestPackagingManifestSchema9AndDependencyHygiene(t *testing.T) {
 	if goDecl != "1.25.5" {
 		t.Fatalf("go.mod go version = %q, want 1.25.5", goDecl)
 	}
-	wantRequires := []string{"github.com/relux-works/skill-agent-facing-api/agentquery v1.8.0"}
+	wantRequires := []string{"github.com/relux-works/agentic-query/go v0.1.0"}
 	if !reflect.DeepEqual(requires, wantRequires) {
 		t.Fatalf("go.mod requires = %v, want exact %v", requires, wantRequires)
 	}
@@ -1006,8 +1006,8 @@ func TestPackagingManifestSchema9AndDependencyHygiene(t *testing.T) {
 			if strings.HasPrefix(p, "github.com/relux-works/agentic-board/") {
 				continue // local module packages
 			}
-			if p == "github.com/relux-works/skill-agent-facing-api/agentquery" {
-				continue // sole approved first-party pure-stdlib root package
+			if p == "github.com/relux-works/agentic-query/go/agentquery" {
+				continue // sole approved first-party pure-stdlib agentquery package
 			}
 			t.Fatalf("forbidden external import %q in %s", p, path)
 		}
