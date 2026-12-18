@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=CONF-002 type=conformance state=accepted rev_no=5 rev_id=rev_jufkbba6iqkf7hvutnztbnimwu -->
+<!-- spec-sync: key=CONF-002 type=conformance state=accepted rev_no=6 rev_id=rev_ad5aehmjxdgu45dzuc4xpbtfpy -->
 
-> **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r5` (`rev_jufkbba6iqkf7hvutnztbnimwu`)
+> **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r6` (`rev_ad5aehmjxdgu45dzuc4xpbtfpy`)
 > **Grounded On:** [SPEC-003](./SPEC-003.md)
 
 # CONF-002: DataProvider & LocalFS Storage Executable Conformance Suite

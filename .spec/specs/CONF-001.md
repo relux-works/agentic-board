@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=CONF-001 type=conformance state=accepted rev_no=6 rev_id=rev_rbcwtimhzh3epxlyomkorctsqi -->
+<!-- spec-sync: key=CONF-001 type=conformance state=accepted rev_no=7 rev_id=rev_x4r25zrj46fsabvno4ujmg75rq -->
 
-> **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r6` (`rev_rbcwtimhzh3epxlyomkorctsqi`)
+> **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r7` (`rev_x4r25zrj46fsabvno4ujmg75rq`)
 > **Grounded On:** [SPEC-001](./SPEC-001.md)
 
 # CONF-001: Domain & DAG Engine Executable Conformance Suite

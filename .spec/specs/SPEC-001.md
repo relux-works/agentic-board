@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=SPEC-001 type=spec state=accepted rev_no=8 rev_id=rev_rdo3z4mjkao6siqwvtudjnwhm4 -->
+<!-- spec-sync: key=SPEC-001 type=spec state=accepted rev_no=9 rev_id=rev_uhwaplnpklac3v7eq73rl6dldu -->
 
-> **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r8` (`rev_rdo3z4mjkao6siqwvtudjnwhm4`)
+> **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r9` (`rev_uhwaplnpklac3v7eq73rl6dldu`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 > **Supports:** [CONF-001](./CONF-001.md)
 
